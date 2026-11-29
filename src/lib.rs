@@ -7,6 +7,7 @@ mod fmt;
 include!(concat!(env!("OUT_DIR"), "/_macros.rs"));
 
 mod macros;
+mod atomic;
 #[cfg(dma)]
 use embassy_hal_internal::interrupt::Priority;
 pub use py32_metapac as pac;
