@@ -11,7 +11,7 @@ use embassy_hal_internal::Peri;
 
 use super::low_level::Timer;
 use super::{Channel1Pin, Channel2Pin, GeneralInstance4Channel};
-use crate::gpio::{AfType, AnyPin, Pull};
+use crate::gpio::{AfType, Flex, Pull};
 
 /// Counting direction
 pub enum Direction {
@@ -28,7 +28,7 @@ pub enum Ch2 {}
 
 /// Wrapper for using a pin with QEI.
 pub struct QeiPin<'d, T, Channel> {
-    _pin: Peri<'d, AnyPin>,
+    _pin: core::mem::ManuallyDrop<Flex<'d>>,
     phantom: PhantomData<(T, Channel)>,
 }
 
@@ -38,11 +38,11 @@ macro_rules! channel_impl {
             #[doc = concat!("Create a new ", stringify!($channel), " QEI pin instance.")]
             pub fn $new_chx(pin: Peri<'d, impl $pin_trait<T>>) -> Self {
                 critical_section::with(|_| {
-                    pin.set_low();
-                    pin.set_as_af(pin.af_num(), AfType::input(Pull::None));
+                    pin.pin_number().set_low();
+                    pin.pin_number().set_as_af(pin.af_num(), AfType::input(Pull::None));
                 });
                 QeiPin {
-                    _pin: pin.into(),
+                    _pin: core::mem::ManuallyDrop::new(crate::gpio::Flex::new(pin)),
                     phantom: PhantomData,
                 }
             }

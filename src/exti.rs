@@ -13,7 +13,7 @@ use core::task::{Context, Poll};
 use embassy_hal_internal::{impl_peripheral, Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
 
-use crate::gpio::{AnyPin, Input, Level, Pin as GpioPin, Pull};
+use crate::gpio::{ExtiPin, Input, Level, Pin as GpioPin, Pull};
 use crate::pac::exti::regs::Lines;
 use crate::pac::EXTI;
 use crate::{interrupt, pac, peripherals};
@@ -82,8 +82,7 @@ impl<'d> Unpin for ExtiInput<'d> {}
 
 impl<'d> ExtiInput<'d> {
     /// Create an EXTI input.
-    pub fn new<T: GpioPin>(pin: Peri<'d, T>, ch: Peri<'d, T::ExtiChannel>, pull: Pull) -> Self {
-        // Needed if using AnyPin+AnyChannel.
+    pub fn new<T: GpioPin + ExtiPin>(pin: Peri<'d, T>, ch: Peri<'d, T::ExtiChannel>, pull: Pull) -> Self {
         assert_eq!(pin.pin(), ch.number());
 
         Self {
@@ -103,7 +102,7 @@ impl<'d> ExtiInput<'d> {
 
     /// Get the pin level.
     pub fn get_level(&self) -> Level {
-        self.pin.get_level()
+        self.pin.level()
     }
 
     /// Asynchronously wait until the pin is high.
@@ -206,7 +205,7 @@ impl<'d> embedded_hal_async::digital::Wait for ExtiInput<'d> {
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 struct ExtiInputFuture<'a> {
     pin: u8,
-    phantom: PhantomData<&'a mut AnyPin>,
+    phantom: PhantomData<&'a mut ()>,
 }
 
 impl<'a> ExtiInputFuture<'a> {

@@ -11,7 +11,7 @@ use embassy_hal_internal::Peri;
 
 use super::low_level::{CountingMode, OutputCompareMode, OutputPolarity, Timer};
 use super::{Channel, Channel1Pin, Channel2Pin, Channel3Pin, Channel4Pin, GeneralInstance4Channel};
-use crate::gpio::{AfType, AnyPin, OutputType, Speed};
+use crate::gpio::{AfType, Flex, OutputType, Speed};
 use crate::time::Hertz;
 
 /// Channel 1 marker type.
@@ -27,7 +27,7 @@ pub enum Ch4 {}
 ///
 /// This wraps a pin to make it usable with PWM.
 pub struct PwmPin<'d, T, C> {
-    _pin: Peri<'d, AnyPin>,
+    _pin: core::mem::ManuallyDrop<Flex<'d>>,
     phantom: PhantomData<(T, C)>,
 }
 
@@ -37,11 +37,11 @@ macro_rules! channel_impl {
             #[doc = concat!("Create a new ", stringify!($channel), " PWM pin instance.")]
             pub fn $new_chx(pin: Peri<'d, impl $pin_trait<T>>, output_type: OutputType) -> Self {
                 critical_section::with(|_| {
-                    pin.set_low();
-                    pin.set_as_af(pin.af_num(), AfType::output(output_type, Speed::VeryHigh));
+                    pin.pin_number().set_low();
+                    pin.pin_number().set_as_af(pin.af_num(), AfType::output(output_type, Speed::VeryHigh));
                 });
                 PwmPin {
-                    _pin: pin.into(),
+                    _pin: core::mem::ManuallyDrop::new(crate::gpio::Flex::new(pin)),
                     phantom: PhantomData,
                 }
             }

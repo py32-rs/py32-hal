@@ -23,6 +23,7 @@ mod common;
 fn main() {
     let mut cfgs = common::CfgSet::new();
     common::set_target_cfgs(&mut cfgs);
+    cfgs.declare("afio");
 
     let chip_name = match env::vars()
         .map(|(a, _)| a)
