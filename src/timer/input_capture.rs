@@ -16,7 +16,7 @@ use super::{
     CaptureCompareInterruptHandler, Channel, Channel1Pin, Channel2Pin, Channel3Pin, Channel4Pin,
     GeneralInstance4Channel,
 };
-use crate::gpio::{AfType, AnyPin, Pull};
+use crate::gpio::{AfType, Flex, Pull};
 use crate::interrupt::typelevel::{Binding, Interrupt};
 use crate::time::Hertz;
 
@@ -33,7 +33,7 @@ pub enum Ch4 {}
 ///
 /// This wraps a pin to make it usable with capture.
 pub struct CapturePin<'d, T, C> {
-    _pin: Peri<'d, AnyPin>,
+    _pin: core::mem::ManuallyDrop<Flex<'d>>,
     phantom: PhantomData<(T, C)>,
 }
 
@@ -42,9 +42,9 @@ macro_rules! channel_impl {
         impl<'d, T: GeneralInstance4Channel> CapturePin<'d, T, $channel> {
             #[doc = concat!("Create a new ", stringify!($channel), " capture pin instance.")]
             pub fn $new_chx(pin: Peri<'d, impl $pin_trait<T>>, pull: Pull) -> Self {
-                pin.set_as_af(pin.af_num(), AfType::input(pull));
+                pin.pin_number().set_as_af(pin.af_num(), AfType::input(pull));
                 CapturePin {
-                    _pin: pin.into(),
+                    _pin: core::mem::ManuallyDrop::new(crate::gpio::Flex::new(pin)),
                     phantom: PhantomData,
                 }
             }

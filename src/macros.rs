@@ -1,8 +1,8 @@
-#![macro_use]
-
 // The following code is modified from embassy-stm32
 // https://github.com/embassy-rs/embassy/tree/main/embassy-stm32
 // Special thanks to the Embassy Project and its contributors for their work!
+
+#![macro_use]
 
 macro_rules! peri_trait {
     (
@@ -126,8 +126,24 @@ macro_rules! new_dma {
 }
 
 macro_rules! new_pin {
-    ($name:ident, $af_type:expr) => {{
-        $name.set_as_af($name.af_num(), $af_type);
-        Some($name.into())
+    ($name:ident, $af_type:expr) => {
+        Some(set_as_af!($name, $af_type))
+    };
+}
+
+/// Macro to configure a pin for alternate function use, returning it as a [`Flex`](crate::gpio::Flex).
+///
+/// The optional third argument is called with the `&mut Flex` before the AF is configured.
+macro_rules! set_as_af {
+    ($pin:expr, $af_type:expr) => {
+        set_as_af!($pin, $af_type, |_| {})
+    };
+    ($pin:expr, $af_type:expr, $before:expr) => {{
+        let pin = $pin;
+        let af_num = pin.af_num();
+        let mut pin = crate::gpio::Flex::new(pin);
+        ($before)(&mut pin);
+        pin.set_as_af(af_num, $af_type);
+        pin
     }};
 }
