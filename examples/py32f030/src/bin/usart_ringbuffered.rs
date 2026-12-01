@@ -24,7 +24,7 @@ async fn main(spawner: Spawner) {
     info!("Hello World!");
 
     let config = Config::default();
-    let usart = Uart::new(p.USART2, p.PA1, p.PA0, Irqs, p.DMA1_CH3, p.DMA1_CH1, config).unwrap();
+    let usart = Uart::new(p.USART2, p.PA0, p.PA1, p.DMA1_CH3, p.DMA1_CH1, Irqs, config).unwrap();
 
     let (tx, rx) = usart.split();
     static mut DMA_BUF: [u8; DMA_BUF_SIZE] = [0; DMA_BUF_SIZE];

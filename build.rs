@@ -24,6 +24,8 @@ fn main() {
     let mut cfgs = common::CfgSet::new();
     common::set_target_cfgs(&mut cfgs);
     cfgs.declare("afio");
+    cfgs.declare_all(&["usart_v3", "usart_v4"]);
+    println!(r#"cargo:rustc-check-cfg=cfg(feature, values("low-power"))"#);
 
     let chip_name = match env::vars()
         .map(|(a, _)| a)
