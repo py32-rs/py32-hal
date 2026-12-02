@@ -185,9 +185,6 @@ pub fn init(config: Config, #[cfg(feature = "time-driver-systick")] systick: SYS
             #[cfg(feature = "time-driver-systick")]
             systick_time_driver::init(cs, systick);
 
-            #[cfg(feature = "exti")]
-            exti::init(cs);
-
             #[cfg(dma)]
             dma::init(cs, config.dma_interrupt_priority);
         };

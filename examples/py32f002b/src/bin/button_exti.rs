@@ -3,9 +3,14 @@
 
 use defmt::*;
 use embassy_executor::Spawner;
-use py32_hal::exti::ExtiInput;
+use py32_hal::exti::{self, ExtiInput};
 use py32_hal::gpio::Pull;
+use py32_hal::{bind_interrupts, peripherals};
 use {defmt_rtt as _, panic_probe as _};
+
+bind_interrupts!(struct Irqs {
+    EXTI0_1 => exti::InterruptHandler<peripherals::EXTI0>;
+});
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
@@ -15,7 +20,7 @@ async fn main(_spawner: Spawner) {
     // PA2 and PB6 are SWD pins, so reusing them may lock you out of programming.
     // Refer to the `unsafe-reuse-swd-pins` feature's comments in py32-hal/Cargo.toml.
 
-    let mut button = ExtiInput::new(p.PA0, p.EXTI0, Pull::Up);
+    let mut button = ExtiInput::new_async(p.PA0, p.EXTI0, Pull::Up, Irqs);
 
     info!("Press the USER button...");
 

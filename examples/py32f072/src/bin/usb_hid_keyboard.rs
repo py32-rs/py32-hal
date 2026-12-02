@@ -7,7 +7,7 @@ use defmt::*;
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use py32_hal::bind_interrupts;
-use py32_hal::exti::ExtiInput;
+use py32_hal::exti::{self, ExtiInput};
 use py32_hal::gpio::Pull;
 use py32_hal::rcc::{HsiFs, Pll, PllMul, PllSource, Sysclk};
 use py32_hal::usb::{Driver, InterruptHandler};
@@ -20,6 +20,7 @@ use usbd_hid::descriptor::{KeyboardReport, SerializedDescriptor};
 
 bind_interrupts!(struct Irqs {
     USB => InterruptHandler<py32_hal::peripherals::USB>;
+    EXTI0_1 => exti::InterruptHandler<py32_hal::peripherals::EXTI0>;
 });
 
 #[embassy_executor::main]
@@ -96,7 +97,7 @@ async fn main(_spawner: Spawner) {
 
     let (reader, mut writer) = hid.split();
 
-    let mut button = ExtiInput::new(p.PB0, p.EXTI0, Pull::Up);
+    let mut button = ExtiInput::new_async(p.PB0, p.EXTI0, Pull::Up, Irqs);
 
     // Do stuff with the class!
     let in_fut = async {

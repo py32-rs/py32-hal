@@ -1508,6 +1508,8 @@ fn main() {
 
     // // ========
     // // Write peripheral_interrupts module.
+    let exti_port_f: u8 = if METADATA.peripherals.iter().any(|p| p.name == "GPIOC") { 3 } else { 2 };
+    g.extend(quote!(pub(crate) const EXTI_PORT_F: u8 = #exti_port_f;));
     let mut mt = TokenStream::new();
     for p in METADATA.peripherals {
         let mut pt = TokenStream::new();
