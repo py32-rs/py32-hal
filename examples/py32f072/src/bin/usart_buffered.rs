@@ -29,16 +29,7 @@ async fn main(_spawner: Spawner) {
     let config = Config::default();
     let mut tx_buf = [0u8; 256];
     let mut rx_buf = [0u8; 256];
-    let mut usart = BufferedUart::new(
-        p.USART1,
-        Irqs,
-        p.PA10,
-        p.PA9,
-        &mut tx_buf,
-        &mut rx_buf,
-        config,
-    )
-    .unwrap();
+    let mut usart = BufferedUart::new(p.USART1, p.PA9, p.PA10, Irqs, &mut tx_buf, &mut rx_buf, config).unwrap();
 
     usart.write_all(b"Hello Embassy World!\r\n").await.unwrap();
     info!("wrote Hello, starting echo");
