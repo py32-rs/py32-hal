@@ -1,0 +1,539 @@
+//! External Interrupts (EXTI)
+use core::convert::Infallible;
+use core::future::Future;
+use core::marker::PhantomData;
+use core::pin::Pin;
+use core::task::{Context, Poll};
+
+use embassy_hal_internal::PeripheralType;
+use embassy_sync::waitqueue::AtomicWaker;
+
+use crate::gpio::{ExtiPin, Flex, Input, Level, Pin as GpioPin, Pull};
+use crate::interrupt::Interrupt as InterruptEnum;
+use crate::interrupt::typelevel::{Binding, Handler, Interrupt as InterruptType};
+use crate::mode::{Async, Blocking, Mode as PeriMode};
+use crate::pac::EXTI;
+use crate::{Peri, pac};
+
+#[macro_use]
+mod low_level;
+pub use low_level::{InterruptState, TriggerEdge};
+
+pub mod blocking;
+
+#[inline(always)]
+fn cpu_regs() -> pac::exti::Exti {
+    EXTI
+}
+
+fn exticr_regs() -> pac::exti::Exti {
+    EXTI
+}
+
+/// Service one EXTI line from its interrupt handler.
+///
+/// Only acts if the line is both pending and unmasked, i.e. an `ExtiInputFuture` is waiting on it.
+/// Lines that are not ours (other async channels sharing the vector, or lines the user handles
+/// manually) are left untouched.
+fn on_irq(line: u8, waker: &AtomicWaker) {
+    if !low_level::is_exti_pending(line) {
+        return;
+    }
+
+    let line_idx = line as usize;
+    let ours = critical_section::with(|_| {
+        let imr = cpu_regs().imr();
+        if !imr.read().line(line_idx) {
+            return false;
+        }
+        // Notify the future that the edge happened by masking the line.
+        imr.modify(|w| w.set_line(line_idx, false));
+        true
+    });
+    if !ours {
+        return;
+    }
+
+    low_level::clear_exti_pending_mask(1 << line);
+    waker.wake();
+}
+
+/// EXTI input driver.
+///
+/// This driver augments a GPIO `Input` with EXTI functionality. EXTI is not
+/// built into `Input` itself because it needs to take ownership of the corresponding
+/// EXTI channel, which is a limited resource.
+///
+/// Pins PA5, PB5, PC5... all use EXTI channel 5, so you can't use EXTI on, say, PA5 and PC5 at the same time.
+pub struct ExtiInput<'d, Mode: PeriMode = Blocking> {
+    pin: Input<'d>,
+    waker: Mode::IfAsync<&'static AtomicWaker>,
+    _kind: PhantomData<Mode>,
+}
+
+impl<'d, Mode: PeriMode> Unpin for ExtiInput<'d, Mode> {}
+
+impl<'d, Mode: PeriMode> ExtiInput<'d, Mode> {
+    /// Get whether the pin is high.
+    pub fn is_high(&self) -> bool {
+        self.pin.is_high()
+    }
+
+    /// Get whether the pin is low.
+    pub fn is_low(&self) -> bool {
+        self.pin.is_low()
+    }
+
+    /// Get the pin level.
+    pub fn level(&self) -> Level {
+        self.pin.level()
+    }
+
+    /// The pin's EXTI line, as trigger tables number it.
+    pub fn line(&self) -> u8 {
+        self.pin.pin.pin.pin() as u8
+    }
+
+    /// Enable the line's event output on `trigger_edge`.
+    ///
+    /// An event wakes `WFE` and can trigger DMA or timers; the interrupt is left as it is. Waiting
+    /// on this input also sets the edge. Disable the event before dropping the input.
+    pub fn enable_event(&mut self, trigger_edge: TriggerEdge) {
+        let pin_num = self.pin.pin.pin.pin();
+        let port_num = self.pin.pin.pin.port();
+        critical_section::with(|_| {
+            low_level::configure_exti_pin(pin_num, port_num, trigger_edge);
+            low_level::set_exti_event_enabled(pin_num, true);
+        });
+    }
+
+    /// Disable the line's event output.
+    pub fn disable_event(&mut self) {
+        low_level::set_exti_event_enabled(self.pin.pin.pin.pin(), false);
+    }
+
+    /// Unsafely clone (duplicate) an ExtiInput.
+    pub const unsafe fn clone_unchecked(&self) -> Self {
+        Self {
+            pin: Input {
+                pin: self.pin.pin.clone_unchecked(),
+            },
+            // SAFETY: `waker` is `()` or a `&'static`, both `Copy`.
+            waker: unsafe { core::ptr::read(&self.waker) },
+            _kind: PhantomData,
+        }
+    }
+}
+
+impl<'d> ExtiInput<'d, Async> {
+    /// Create an EXTI input.
+    ///
+    /// The Binding must bind the Channel's IRQ to [InterruptHandler].
+    pub fn new_async<T: ExtiPin + GpioPin>(
+        pin: Peri<'d, T>,
+        _ch: Peri<'d, T::ExtiChannel>,
+        pull: Pull,
+        _irq: impl Binding<
+            <<T as ExtiPin>::ExtiChannel as Channel>::IRQ,
+            InterruptHandler<T::ExtiChannel>,
+        >,
+    ) -> Self {
+        Self::new_inner::<T::ExtiChannel>(Input::new(pin, pull))
+    }
+
+    /// Create an EXTI input from an existing [`Input`] pin.
+    ///
+    /// Useful when a pin was previously used as a plain [`Input`] and needs to
+    /// be upgraded to interrupt-driven mode without re-acquiring the peripheral
+    /// token. The pin retains its current pull configuration.
+    ///
+    /// The Binding must bind the Channel's IRQ to [InterruptHandler].
+    pub unsafe fn from_input<C: Channel>(
+        pin: Input<'d>,
+        _ch: Peri<'d, C>,
+        _irq: impl Binding<C::IRQ, InterruptHandler<C>>,
+    ) -> Self {
+        Self::new_inner::<C>(pin)
+    }
+
+    /// Create an EXTI input from an existing [`Flex`] pin.
+    ///
+    /// Useful when a pin was previously used in bidirectional mode (e.g.,
+    /// driven as an output for a hardware entry sequence) and needs to be
+    /// switched to interrupt-driven input mode without re-acquiring the
+    /// peripheral token.
+    ///
+    /// The pin should be in input mode (configured via [`Flex::set_as_input()`])
+    /// before calling this.
+    ///
+    /// The Binding must bind the Channel's IRQ to [InterruptHandler].
+    pub unsafe fn from_flex<C: Channel>(
+        pin: Flex<'d>,
+        _ch: Peri<'d, C>,
+        _irq: impl Binding<C::IRQ, InterruptHandler<C>>,
+    ) -> Self {
+        Self::new_inner::<C>(Input::from_flex(pin))
+    }
+
+    fn new_inner<C: Channel>(pin: Input<'d>) -> Self {
+        // SAFETY: the caller proved with a `Binding` that `InterruptHandler<C>` is bound to `C::IRQ`.
+        unsafe { C::IRQ::enable() };
+
+        Self {
+            pin,
+            waker: C::waker(),
+            _kind: PhantomData,
+        }
+    }
+
+    /// Asynchronously wait until the pin is high.
+    ///
+    /// This returns immediately if the pin is already high.
+    pub async fn wait_for_high(&mut self) {
+        let fut = ExtiInputFuture::new(&self.pin, self.waker, TriggerEdge::Rising, true);
+        if self.is_high() {
+            return;
+        }
+        fut.await
+    }
+
+    /// Asynchronously wait until the pin is low.
+    ///
+    /// This returns immediately if the pin is already low.
+    pub async fn wait_for_low(&mut self) {
+        let fut = ExtiInputFuture::new(&self.pin, self.waker, TriggerEdge::Falling, true);
+        if self.is_low() {
+            return;
+        }
+        fut.await
+    }
+
+    /// Asynchronously wait until the pin sees a rising edge.
+    ///
+    /// If the pin is already high, it will wait for it to go low then back high.
+    pub async fn wait_for_rising_edge(&mut self) {
+        ExtiInputFuture::new(&self.pin, self.waker, TriggerEdge::Rising, true).await
+    }
+
+    /// Asynchronously wait until the pin sees a rising edge.
+    ///
+    /// If the pin is already high, it will wait for it to go low then back high.
+    pub fn poll_for_rising_edge<'a>(&mut self, cx: &mut Context<'a>) {
+        let _ = Pin::new(&mut ExtiInputFuture::new(
+            &self.pin,
+            self.waker,
+            TriggerEdge::Rising,
+            false,
+        ))
+        .poll(cx);
+    }
+
+    /// Asynchronously wait until the pin sees a falling edge.
+    ///
+    /// If the pin is already low, it will wait for it to go high then back low.
+    pub async fn wait_for_falling_edge(&mut self) {
+        ExtiInputFuture::new(&self.pin, self.waker, TriggerEdge::Falling, true).await
+    }
+
+    /// Asynchronously wait until the pin sees a falling edge.
+    ///
+    /// If the pin is already low, it will wait for it to go high then back low.
+    pub fn poll_for_falling_edge<'a>(&mut self, cx: &mut Context<'a>) {
+        let _ = Pin::new(&mut ExtiInputFuture::new(
+            &self.pin,
+            self.waker,
+            TriggerEdge::Falling,
+            false,
+        ))
+        .poll(cx);
+    }
+
+    /// Asynchronously wait until the pin sees any edge (either rising or falling).
+    pub async fn wait_for_any_edge(&mut self) {
+        ExtiInputFuture::new(&self.pin, self.waker, TriggerEdge::Any, true).await
+    }
+
+    /// Asynchronously wait until the pin sees any edge (either rising or falling).
+    pub fn poll_for_any_edge<'a>(&mut self, cx: &mut Context<'a>) {
+        let _ = Pin::new(&mut ExtiInputFuture::new(
+            &self.pin,
+            self.waker,
+            TriggerEdge::Any,
+            false,
+        ))
+        .poll(cx);
+    }
+}
+
+impl<'d> ExtiInput<'d, Blocking> {
+    /// Creates a new EXTI input for use with manual interrupt handling.
+    ///
+    /// This configures and unmasks the EXTI line for the pin, but does not
+    /// provide async methods for waiting on events. You must provide your own
+    /// interrupt handler to service EXTI events and clear pending flags, and
+    /// enable the channel's interrupt vector ([`Channel::IRQ`]) in the NVIC
+    /// yourself. The HAL does not enable EXTI vectors it doesn't use.
+    ///
+    /// For async/await integration with Embassy's executor, use `ExtiInput<Async>` instead.
+    ///
+    /// # Arguments
+    /// * `pin` - The GPIO pin to use
+    /// * `ch` - The EXTI channel corresponding to the pin (consumed for ownership tracking)
+    /// * `pull` - The pull configuration for the pin
+    /// * `trigger_edge` - The edge triggering mode (falling, rising, or any)
+    ///
+    /// # Returns
+    /// A new `ExtiInput` instance with its EXTI line unmasked
+    pub fn new<T: GpioPin + ExtiPin>(
+        pin: Peri<'d, T>,
+        _ch: Peri<'d, T::ExtiChannel>, // Consumed for ownership tracking
+        pull: Pull,
+        trigger_edge: TriggerEdge,
+    ) -> Self {
+        let pin = Input::new(pin, pull);
+
+        low_level::configure_and_enable_exti(&pin, trigger_edge);
+
+        Self {
+            pin,
+            waker: (),
+            _kind: PhantomData,
+        }
+    }
+
+    /// Reconfigures the edge detection mode for this pin's EXTI line
+    ///
+    /// This method updates which edges (rising, falling, or any) will trigger
+    /// interrupts for this pin.
+    /// Note that reconfiguring the edge detection will clear any pending
+    /// interrupt flag for this pin.
+    pub fn set_edge_detection(&mut self, trigger_edge: TriggerEdge) {
+        let pin_num = self.pin.pin.pin.pin();
+        let port_num = self.pin.pin.pin.port();
+        low_level::configure_exti_pin(pin_num, port_num, trigger_edge);
+    }
+
+    /// Enables the EXTI interrupt for this pin
+    pub fn enable_interrupt(&mut self) {
+        let pin_num = self.pin.pin.pin.pin();
+        low_level::set_exti_interrupt_enabled(pin_num, InterruptState::Enabled);
+    }
+
+    /// Disables the EXTI interrupt for this pin
+    pub fn disable_interrupt(&mut self) {
+        let pin_num = self.pin.pin.pin.pin();
+        low_level::set_exti_interrupt_enabled(pin_num, InterruptState::Disabled);
+    }
+
+    /// Clears any pending interrupt for this pin
+    ///
+    /// This method clears the pending interrupt flag for the EXTI line
+    /// associated with this pin. This should typically be called from
+    /// the interrupt handler after processing an interrupt.
+    pub fn clear_pending(&mut self) {
+        let pin_num = self.pin.pin.pin.pin();
+        low_level::clear_exti_pending(pin_num);
+    }
+
+    /// Checks if an interrupt is pending for the current pin
+    ///
+    /// This method checks if there is a pending interrupt on the EXTI line
+    /// associated with this pin.
+    ///
+    /// # Returns
+    /// `true` if an interrupt is pending, `false` otherwise
+    pub fn is_pending(&self) -> bool {
+        let pin_num = self.pin.pin.pin.pin();
+        low_level::is_exti_pending(pin_num)
+    }
+
+    fn pin_mask(&self) -> u32 {
+        1 << self.pin.pin.pin.pin()
+    }
+}
+
+impl<'d, Mode: PeriMode> embedded_hal_02::digital::v2::InputPin for ExtiInput<'d, Mode> {
+    type Error = Infallible;
+
+    fn is_high(&self) -> Result<bool, Self::Error> {
+        Ok(self.is_high())
+    }
+
+    fn is_low(&self) -> Result<bool, Self::Error> {
+        Ok(self.is_low())
+    }
+}
+
+impl<'d, Mode: PeriMode> embedded_hal_1::digital::ErrorType for ExtiInput<'d, Mode> {
+    type Error = Infallible;
+}
+
+impl<'d, Mode: PeriMode> embedded_hal_1::digital::InputPin for ExtiInput<'d, Mode> {
+    fn is_high(&mut self) -> Result<bool, Self::Error> {
+        Ok((*self).is_high())
+    }
+
+    fn is_low(&mut self) -> Result<bool, Self::Error> {
+        Ok((*self).is_low())
+    }
+}
+
+impl<'d> embedded_hal_async::digital::Wait for ExtiInput<'d, Async> {
+    async fn wait_for_high(&mut self) -> Result<(), Self::Error> {
+        self.wait_for_high().await;
+        Ok(())
+    }
+
+    async fn wait_for_low(&mut self) -> Result<(), Self::Error> {
+        self.wait_for_low().await;
+        Ok(())
+    }
+
+    async fn wait_for_rising_edge(&mut self) -> Result<(), Self::Error> {
+        self.wait_for_rising_edge().await;
+        Ok(())
+    }
+
+    async fn wait_for_falling_edge(&mut self) -> Result<(), Self::Error> {
+        self.wait_for_falling_edge().await;
+        Ok(())
+    }
+
+    async fn wait_for_any_edge(&mut self) -> Result<(), Self::Error> {
+        self.wait_for_any_edge().await;
+        Ok(())
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+struct ExtiInputFuture<'a> {
+    pin: u8,
+    waker: &'static AtomicWaker,
+    drop: bool,
+    phantom: PhantomData<&'a mut ()>,
+}
+
+impl<'a> ExtiInputFuture<'a> {
+    fn new(
+        pin: &Input,
+        waker: &'static AtomicWaker,
+        trigger_edge: TriggerEdge,
+        drop: bool,
+    ) -> Self {
+        low_level::configure_and_enable_exti(pin, trigger_edge);
+
+        Self {
+            pin: pin.pin.pin.pin(),
+            waker,
+            drop,
+            phantom: PhantomData,
+        }
+    }
+}
+
+impl<'a> Drop for ExtiInputFuture<'a> {
+    fn drop(&mut self) {
+        if self.drop {
+            critical_section::with(|_| {
+                let pin = self.pin as _;
+                cpu_regs().imr().modify(|w| w.set_line(pin, false));
+                // An edge latched before the mask would otherwise stay pending with the line
+                // masked. `on_irq` ignores masked lines, so the vector would fire forever.
+                low_level::clear_exti_pending_mask(1 << pin);
+            });
+        }
+    }
+}
+
+impl<'a> Future for ExtiInputFuture<'a> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.waker.register(cx.waker());
+
+        let imr = cpu_regs().imr().read();
+        if !imr.line(self.pin as _) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// EXTI interrupt handler for one EXTI channel.
+///
+/// Bind one handler per channel used with [`ExtiInput<Async>`](ExtiInput), on that channel's
+/// interrupt vector ([`Channel::IRQ`]). On chips where several channels share a vector, list one
+/// handler per channel:
+///
+/// ```rust,ignore
+/// bind_interrupts!(struct Irqs {
+///     EXTI15_10 => exti::InterruptHandler<peripherals::EXTI10>, exti::InterruptHandler<peripherals::EXTI13>;
+/// });
+/// ```
+///
+/// The handler only services its own channel, so the same vector can also be bound to your own
+/// [`Handler`] for channels used with [`ExtiInput<Blocking>`](ExtiInput).
+pub struct InterruptHandler<C: Channel> {
+    _marker: PhantomData<C>,
+}
+
+impl<C: Channel> Handler<C::IRQ> for InterruptHandler<C> {
+    unsafe fn on_interrupt() {
+        on_irq(C::NUMBER, C::waker())
+    }
+}
+
+trait SealedChannel {
+    const NUMBER: u8;
+    fn waker() -> &'static AtomicWaker;
+}
+
+/// EXTI channel trait.
+#[allow(private_bounds)]
+pub trait Channel: PeripheralType + SealedChannel + Sized {
+    /// EXTI channel number.
+    fn number(&self) -> u8;
+    /// [Enum-level Interrupt](InterruptEnum), which may be the same for multiple channels.
+    fn irq(&self) -> InterruptEnum;
+    /// [Type-level Interrupt](InterruptType), which may be the same for multiple channels.
+    type IRQ: InterruptType;
+}
+
+macro_rules! impl_exti {
+    ($type:ident, $number:expr) => {
+        impl SealedChannel for crate::peripherals::$type {
+            const NUMBER: u8 = $number;
+            fn waker() -> &'static AtomicWaker {
+                static WAKER: AtomicWaker = AtomicWaker::new();
+                &WAKER
+            }
+        }
+        impl Channel for crate::peripherals::$type {
+            fn number(&self) -> u8 {
+                $number
+            }
+            fn irq(&self) -> InterruptEnum {
+                crate::_generated::peripheral_interrupts::EXTI::$type::IRQ
+            }
+            type IRQ = crate::_generated::peripheral_interrupts::EXTI::$type;
+        }
+    };
+}
+
+impl_exti!(EXTI0, 0);
+impl_exti!(EXTI1, 1);
+impl_exti!(EXTI2, 2);
+impl_exti!(EXTI3, 3);
+impl_exti!(EXTI4, 4);
+impl_exti!(EXTI5, 5);
+impl_exti!(EXTI6, 6);
+impl_exti!(EXTI7, 7);
+impl_exti!(EXTI8, 8);
+impl_exti!(EXTI9, 9);
+impl_exti!(EXTI10, 10);
+impl_exti!(EXTI11, 11);
+impl_exti!(EXTI12, 12);
+impl_exti!(EXTI13, 13);
+impl_exti!(EXTI14, 14);
+impl_exti!(EXTI15, 15);
