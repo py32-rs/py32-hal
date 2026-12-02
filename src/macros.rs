@@ -46,17 +46,30 @@ macro_rules! peri_trait_impl {
 }
 
 macro_rules! pin_trait {
-    ($signal:ident, $instance:path $(, $mode:path)?) => {
+    ($signal:ident, $instance:path $(, $mode:path)? $(, @$afio:ident)?) => {
         #[doc = concat!(stringify!($signal), " pin trait")]
-        pub trait $signal<T: $instance $(, M: $mode)?>: crate::gpio::Pin {
-            #[doc = concat!("Get the AF number needed to use this pin as ", stringify!($signal))]
+        pub trait $signal<T: $instance $(, M: $mode)? $(, #[cfg(afio)] $afio)?>: crate::gpio::Pin {
+            #[cfg(not(afio))]
+            #[doc = concat!("Get the AF number needed to use this pin as `", stringify!($signal),"`.")]
             fn af_num(&self) -> u8;
+
+            #[cfg(afio)]
+            #[doc = concat!("Configures AFIO_MAPR to use this pin as `", stringify!($signal),"`.")]
+            fn afio_remap(&self);
         }
     };
 }
 
 macro_rules! pin_trait_impl {
-    (crate::$mod:ident::$trait:ident$(<$mode:ident>)?, $instance:ident, $pin:ident, $af:expr) => {
+    (crate::$mod:ident::$trait:ident$(<$mode:ident>)?, $instance:ident, $pin:ident, $af:expr $(, $afio:path)?) => {
+        #[cfg(afio)]
+        impl crate::$mod::$trait<crate::peripherals::$instance $(, crate::$mod::$mode)? $(, $afio)?> for crate::peripherals::$pin {
+            fn afio_remap(&self) {
+                // nothing
+            }
+        }
+
+        #[cfg(not(afio))]
         impl crate::$mod::$trait<crate::peripherals::$instance $(, crate::$mod::$mode)?> for crate::peripherals::$pin {
             fn af_num(&self) -> u8 {
                 $af
@@ -126,8 +139,78 @@ macro_rules! new_dma {
 }
 
 macro_rules! new_pin {
-    ($name:ident, $af_type:expr) => {{
-        $name.set_as_af($name.af_num(), $af_type);
-        Some($name.into())
+    ($name:ident, $af_type:expr) => {
+        Some(set_as_af!($name, $af_type))
+    };
+}
+
+/// Macro to configure a pin for alternate function use, returning it as a [`Flex`](crate::gpio::Flex).
+/// For AFIO chips (STM32F1), it calls afio_remap().
+/// For non-AFIO chips, it calls set_as_af() with the pin's af_num().
+///
+/// The optional third argument is called with the `&mut Flex` before the AF is configured.
+macro_rules! set_as_af {
+    ($pin:expr, $af_type:expr) => {
+        set_as_af!($pin, $af_type, |_| {})
+    };
+    ($pin:expr, $af_type:expr, $before:expr) => {{
+        let pin = $pin;
+        #[cfg(afio)]
+        pin.afio_remap();
+        #[cfg(not(afio))]
+        let af_num = pin.af_num();
+        let mut pin = crate::gpio::Flex::new(pin);
+        ($before)(&mut pin);
+        pin.set_as_af(
+            #[cfg(not(afio))]
+            af_num,
+            $af_type,
+        );
+        pin
     }};
+}
+
+#[cfg(afio)]
+#[allow(unused_macros)]
+macro_rules! if_afio {
+    ($($t:tt)*) => {
+        $($t)*
+    }
+}
+#[cfg(not(afio))]
+#[allow(unused_macros)]
+macro_rules! if_afio {
+    (($a:ty, A)) => {
+        ($a,)
+    };
+    (($a:ty, $b:ty, A)) => {
+        ($a,$b)
+    };
+    (($a:ty, $b:ty, $c:ty, A)) => {
+        ($a,$b, $c)
+    };
+    ($type:ident<$lt:lifetime, $a:ty, $b:ty, A>) => {
+        $type<$lt, $a, $b>
+    };
+    ($type:ident<$lt:lifetime, $a:ty, $b:ty, $c:ty, A>) => {
+        $type<$lt, $a, $b, $c>
+    };
+    ($type:ident<$a:ty, A>) => {
+        $type<$a>
+    };
+    ($type:ident<$a:ty, $b:ty, A>) => {
+        $type<$a, $b>
+    };
+    ($type:ident<$a:ty, $b:ty, $c:ty, A>) => {
+        $type<$a, $b, $c>
+    };
+    (impl $trait:ident<$a:ty, A>) => {
+        impl $trait<$a>
+    };
+    (impl $trait:ident<$a:ty, $b:ty, A>) => {
+        impl $trait<$a, $b>
+    };
+    (impl $trait:ident<$a:ty, $b:ty, $c:ty, A>) => {
+        impl $trait<$a, $b, $c>
+    };
 }

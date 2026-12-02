@@ -20,7 +20,7 @@ pub use mode::{Master, MultiMaster};
 
 #[cfg(dma)]
 use crate::dma::ChannelAndRequest;
-use crate::gpio::{AfType, AnyPin, OutputType, SealedPin as _, Speed};
+use crate::gpio::{AfType, Flex, OutputType, Speed};
 use crate::interrupt::typelevel::Interrupt;
 use crate::mode::{Async, Blocking, Mode};
 use crate::rcc::{RccInfo, SealedRccPeripheral};
@@ -194,16 +194,16 @@ impl SlaveAddrConfig {
 
 struct I2CDropGuard<'d> {
     info: &'static Info,
-    _scl: Option<Peri<'d, AnyPin>>,
-    _sda: Option<Peri<'d, AnyPin>>,
+    _scl: Option<Flex<'d>>,
+    _sda: Option<Flex<'d>>,
 }
 
 impl Drop for I2CDropGuard<'_> {
     fn drop(&mut self) {
-        if let Some(scl) = self._scl.as_ref() {
+        if let Some(scl) = self._scl.as_mut() {
             scl.set_as_disconnected();
         }
-        if let Some(sda) = self._sda.as_ref() {
+        if let Some(sda) = self._sda.as_mut() {
             sda.set_as_disconnected();
         }
 
@@ -319,8 +319,8 @@ impl<'d, M: Mode> I2c<'d, M, Master> {
     /// Create a new I2C driver.
     fn new_inner<T: Instance>(
         _peri: Peri<'d, T>,
-        _scl: Option<Peri<'d, AnyPin>>,
-        _sda: Option<Peri<'d, AnyPin>>,
+        _scl: Option<Flex<'d>>,
+        _sda: Option<Flex<'d>>,
         #[cfg(dma)] tx_dma: Option<ChannelAndRequest<'d>>,
         #[cfg(dma)] rx_dma: Option<ChannelAndRequest<'d>>,
         config: Config,

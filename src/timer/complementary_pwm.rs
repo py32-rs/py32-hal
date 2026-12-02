@@ -15,7 +15,7 @@ use super::{
     AdvancedInstance4Channel, Channel, Channel1ComplementaryPin, Channel2ComplementaryPin,
     Channel3ComplementaryPin, Channel4ComplementaryPin,
 };
-use crate::gpio::{AnyPin, OutputType};
+use crate::gpio::{Flex, OutputType};
 use crate::time::Hertz;
 use crate::timer::low_level::OutputCompareMode;
 
@@ -23,7 +23,7 @@ use crate::timer::low_level::OutputCompareMode;
 ///
 /// This wraps a pin to make it usable with PWM.
 pub struct ComplementaryPwmPin<'d, T, C> {
-    _pin: Peri<'d, AnyPin>,
+    _pin: core::mem::ManuallyDrop<Flex<'d>>,
     phantom: PhantomData<(T, C)>,
 }
 
@@ -33,14 +33,14 @@ macro_rules! complementary_channel_impl {
             #[doc = concat!("Create a new ", stringify!($channel), " complementary PWM pin instance.")]
             pub fn $new_chx(pin: Peri<'d, impl $pin_trait<T>>, output_type: OutputType) -> Self {
                 critical_section::with(|_| {
-                    pin.set_low();
-                    pin.set_as_af(
+                    pin.pin_number().set_low();
+                    pin.pin_number().set_as_af(
                         pin.af_num(),
                         crate::gpio::AfType::output(output_type, crate::gpio::Speed::VeryHigh),
                     );
                 });
                 ComplementaryPwmPin {
-                    _pin: pin.into(),
+                    _pin: core::mem::ManuallyDrop::new(crate::gpio::Flex::new(pin)),
                     phantom: PhantomData,
                 }
             }

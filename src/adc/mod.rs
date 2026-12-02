@@ -151,7 +151,7 @@ macro_rules! impl_adc_pin {
             for crate::Peri<'_, crate::peripherals::$pin>
         {
             fn setup(&mut self) {
-                <crate::peripherals::$pin as crate::gpio::SealedPin>::set_as_analog(self);
+                <crate::peripherals::$pin as crate::gpio::SealedPin>::pin_number(self).set_as_analog();
             }
 
             fn channel(&self) -> u8 {

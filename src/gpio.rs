@@ -1,25 +1,25 @@
 //! General-purpose Input/Output (GPIO)
 
-// The following code is modified from embassy-stm32
-// https://github.com/embassy-rs/embassy/tree/main/embassy-stm32
-// Special thanks to the Embassy Project and its contributors for their work!
-
 #![macro_use]
 use core::convert::Infallible;
+use core::marker::PhantomData;
 
 use critical_section::CriticalSection;
-use embassy_hal_internal::{impl_peripheral, Peri, PeripheralType};
+use embassy_hal_internal::{Peri, PeripheralType};
 
 use crate::pac::gpio::{self, vals};
-use crate::{pac, peripherals};
+use crate::peripherals;
 
 /// GPIO flexible pin.
 ///
 /// This pin can either be a disconnected, input, or output pin, or both. The level register bit will remain
 /// set while not in output mode, so the pin's level will be 'remembered' when it is not in output
 /// mode.
+#[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Flex<'d> {
-    pub(crate) pin: Peri<'d, AnyPin>,
+    pub(crate) pin: PinNumber,
+    _phantom: PhantomData<&'d mut ()>,
 }
 
 impl<'d> Flex<'d> {
@@ -31,7 +31,18 @@ impl<'d> Flex<'d> {
     #[inline]
     pub fn new(pin: Peri<'d, impl Pin>) -> Self {
         // Pin will be in disconnected state.
-        Self { pin: pin.into() }
+        Self {
+            pin: pin.pin_number(),
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Unsafely clone (duplicate) a Flex.
+    pub const unsafe fn clone_unchecked(&self) -> Flex<'d> {
+        Flex {
+            pin: self.pin,
+            _phantom: PhantomData,
+        }
     }
 
     /// Put the pin into input mode.
@@ -42,10 +53,31 @@ impl<'d> Flex<'d> {
         critical_section::with(|_| {
             let r = self.pin.block();
             let n = self.pin.pin() as usize;
+            #[cfg(any())]
+            {
+                let cnf = match pull {
+                    Pull::Up => {
+                        r.bsrr().write(|w| w.set_bs(n, true));
+                        vals::CnfIn::PULL
+                    }
+                    Pull::Down => {
+                        r.bsrr().write(|w| w.set_br(n, true));
+                        vals::CnfIn::PULL
+                    }
+                    Pull::None => vals::CnfIn::FLOATING,
+                };
 
-            r.pupdr().modify(|w| w.set_pupdr(n, pull.to_pupdr()));
-            r.otyper().modify(|w| w.set_ot(n, vals::Ot::PUSHPULL));
-            r.moder().modify(|w| w.set_moder(n, vals::Moder::INPUT));
+                r.cr(n / 8).modify(|w| {
+                    w.set_mode(n % 8, vals::Mode::INPUT);
+                    w.set_cnf_in(n % 8, cnf);
+                });
+            }
+            #[cfg(gpio_v1)]
+            {
+                r.pupdr().modify(|w| w.set_pupdr(n, pull.to_pupdr()));
+                r.otyper().modify(|w| w.set_ot(n, vals::Ot::PUSHPULL));
+                r.moder().modify(|w| w.set_moder(n, vals::Moder::INPUT));
+            }
         });
     }
 
@@ -60,11 +92,20 @@ impl<'d> Flex<'d> {
         critical_section::with(|_| {
             let r = self.pin.block();
             let n = self.pin.pin() as usize;
-
-            r.pupdr().modify(|w| w.set_pupdr(n, vals::Pupdr::FLOATING));
-            r.otyper().modify(|w| w.set_ot(n, vals::Ot::PUSHPULL));
-            r.ospeedr().modify(|w| w.set_ospeedr(n, speed.to_ospeedr()));
-            r.moder().modify(|w| w.set_moder(n, vals::Moder::OUTPUT));
+            #[cfg(any())]
+            {
+                r.cr(n / 8).modify(|w| {
+                    w.set_mode(n % 8, speed.to_mode());
+                    w.set_cnf_out(n % 8, vals::CnfOut::PUSHPULL);
+                });
+            }
+            #[cfg(gpio_v1)]
+            {
+                r.pupdr().modify(|w| w.set_pupdr(n, vals::Pupdr::FLOATING));
+                r.otyper().modify(|w| w.set_ot(n, vals::Ot::PUSHPULL));
+                r.ospeedr().modify(|w| w.set_ospeedr(n, speed.to_ospeedr()));
+                r.moder().modify(|w| w.set_moder(n, vals::Moder::OUTPUT));
+            }
         });
     }
 
@@ -80,6 +121,16 @@ impl<'d> Flex<'d> {
     /// The internal weak pull-up and pull-down resistors will be disabled.
     #[inline(never)]
     pub fn set_as_input_output(&mut self, speed: Speed) {
+        #[cfg(any())]
+        critical_section::with(|_| {
+            let r = self.pin.block();
+            let n = self.pin.pin() as usize;
+            r.cr(n / 8).modify(|w| w.set_mode(n % 8, speed.to_mode()));
+            r.cr(n / 8)
+                .modify(|w| w.set_cnf_out(n % 8, vals::CnfOut::OPENDRAIN));
+        });
+
+        #[cfg(gpio_v1)]
         self.set_as_input_output_pull(speed, Pull::None);
     }
 
@@ -88,6 +139,7 @@ impl<'d> Flex<'d> {
     /// This works like [`Self::set_as_input_output()`], but it also allows to enable the internal
     /// weak pull-up or pull-down resistors.
     #[inline(never)]
+    #[cfg(gpio_v1)]
     pub fn set_as_input_output_pull(&mut self, speed: Speed, pull: Pull) {
         critical_section::with(|_| {
             let r = self.pin.block();
@@ -109,15 +161,122 @@ impl<'d> Flex<'d> {
         self.pin.set_as_analog();
     }
 
+    /// Put the pin into disconnected mode.
+    ///
+    /// This is the same as analog mode. The internal weak pull-up and pull-down resistors will be
+    /// disabled.
+    #[inline]
+    pub fn set_as_disconnected(&mut self) {
+        critical_section::with(|_| {
+            self.pin.set_as_disconnected();
+        });
+    }
+
     /// Put the pin into AF mode, unchecked.
     ///
     /// This puts the pin into the AF mode, with the requested number and AF type. This is
     /// completely unchecked, it can attach the pin to literally any peripheral, so use with care.
     #[inline]
-    pub fn set_as_af_unchecked(&mut self, af_num: u8, af_type: AfType) {
+    pub fn set_as_af_unchecked(&mut self, #[cfg(not(afio))] af_num: u8, af_type: AfType) {
         critical_section::with(|_| {
-            self.pin.set_as_af(af_num, af_type);
+            self.set_as_af(
+                #[cfg(not(afio))]
+                af_num,
+                af_type,
+            );
         });
+    }
+
+    /// Put the pin into AF mode, without taking a critical section.
+    #[inline]
+    pub(crate) fn set_as_af(&mut self, #[cfg(not(afio))] af_num: u8, af_type: AfType) {
+        self.pin.set_as_af(
+            #[cfg(not(afio))]
+            af_num,
+            af_type,
+        );
+    }
+
+    /// Set the output speed, without taking a critical section.
+    #[inline]
+    #[cfg(gpio_v1)]
+    pub(crate) fn set_speed(&mut self, speed: Speed) {
+        self.pin.set_speed(speed);
+    }
+
+    /// Give up the pin, leaving it configured.
+    ///
+    /// Dropping disconnects the pin, this doesn't. The pin keeps its configuration after the
+    /// borrow it came from ends.
+    #[inline]
+    pub fn persist(self) {
+        core::mem::forget(self);
+    }
+
+    /// Is the pin configured as an input?
+    ///
+    /// This is true after [`Self::set_as_input()`] or [`Self::set_as_input_output()`].
+    #[inline]
+    pub fn is_input(&self) -> bool {
+        let r = self.pin.block();
+        let n = self.pin.pin() as usize;
+
+        #[cfg(any())]
+        return {
+            let cr = r.cr(n / 8).read();
+            match cr.mode(n % 8) {
+                vals::Mode::INPUT => cr.cnf_in(n % 8) != vals::CnfIn::ANALOG,
+                _ => cr.cnf_out(n % 8) == vals::CnfOut::OPENDRAIN,
+            }
+        };
+
+        #[cfg(gpio_v1)]
+        return match r.moder().read().moder(n) {
+            vals::Moder::INPUT => true,
+            vals::Moder::OUTPUT => r.otyper().read().ot(n) == vals::Ot::OPENDRAIN,
+            _ => false,
+        };
+    }
+
+    /// Is the pin configured as an output?
+    ///
+    /// This is true after [`Self::set_as_output()`] or [`Self::set_as_input_output()`].
+    #[inline]
+    pub fn is_output(&self) -> bool {
+        let r = self.pin.block();
+        let n = self.pin.pin() as usize;
+
+        #[cfg(any())]
+        return {
+            let cr = r.cr(n / 8).read();
+            cr.mode(n % 8) != vals::Mode::INPUT
+                && matches!(
+                    cr.cnf_out(n % 8),
+                    vals::CnfOut::PUSHPULL | vals::CnfOut::OPENDRAIN
+                )
+        };
+
+        #[cfg(gpio_v1)]
+        return r.moder().read().moder(n) == vals::Moder::OUTPUT;
+    }
+
+    /// Is the pin disconnected?
+    ///
+    /// This is true after [`Self::set_as_disconnected()`] or [`Self::set_as_analog()`], since a
+    /// disconnected pin is in analog mode.
+    #[inline]
+    pub fn is_disconnected(&self) -> bool {
+        let r = self.pin.block();
+        let n = self.pin.pin() as usize;
+
+        #[cfg(any())]
+        return {
+            let cr = r.cr(n / 8).read();
+            cr.mode(n % 8) == vals::Mode::INPUT && cr.cnf_in(n % 8) == vals::CnfIn::ANALOG
+        };
+
+        #[cfg(gpio_v1)]
+        return r.moder().read().moder(n) == vals::Moder::ANALOG;
     }
 
     /// Get whether the pin input level is high.
@@ -135,7 +294,7 @@ impl<'d> Flex<'d> {
 
     /// Get the current pin input level.
     #[inline]
-    pub fn get_level(&self) -> Level {
+    pub fn level(&self) -> Level {
         self.is_high().into()
     }
 
@@ -154,7 +313,7 @@ impl<'d> Flex<'d> {
 
     /// Get the current output level.
     #[inline]
-    pub fn get_output_level(&self) -> Level {
+    pub fn output_level(&self) -> Level {
         self.is_set_high().into()
     }
 
@@ -193,9 +352,8 @@ impl<'d> Flex<'d> {
 impl<'d> Drop for Flex<'d> {
     #[inline]
     fn drop(&mut self) {
-        critical_section::with(|_| {
-            self.pin.set_as_disconnected();
-        });
+        trace!("gpio: dropping {}", self.pin);
+        self.set_as_disconnected();
     }
 }
 
@@ -212,6 +370,7 @@ pub enum Pull {
 }
 
 impl Pull {
+    #[cfg(gpio_v1)]
     const fn to_pupdr(self) -> vals::Pupdr {
         match self {
             Pull::None => vals::Pupdr::FLOATING,
@@ -228,22 +387,36 @@ impl Pull {
 #[derive(Debug, Copy, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Speed {
-    /// Output speed 00
+    #[cfg_attr(any(), doc = "Output speed OUTPUT2MHZ")]
+    #[cfg_attr(gpio_v1, doc = "Output speed 00")]
     Low,
-    /// Output speed 01
+    #[cfg_attr(any(), doc = "Output speed OUTPUT10MHZ")]
+    #[cfg_attr(gpio_v1, doc = "Output speed 01")]
     Medium,
-    /// Output speed 10
+    #[cfg_attr(gpio_v1, doc = "Output speed 10")]
+    #[cfg(not(any(any(), any())))]
     High,
-    /// Output speed 11
+    #[cfg_attr(any(), doc = "Output speed OUTPUT50MHZ")]
+    #[cfg_attr(gpio_v1, doc = "Output speed 11")]
     VeryHigh,
 }
 
 impl Speed {
+    #[cfg(any())]
+    const fn to_mode(self) -> vals::Mode {
+        match self {
+            Speed::Low => vals::Mode::OUTPUT2MHZ,
+            Speed::Medium => vals::Mode::OUTPUT10MHZ,
+            Speed::VeryHigh => vals::Mode::OUTPUT50MHZ,
+        }
+    }
+
+    #[cfg(gpio_v1)]
     const fn to_ospeedr(self: Speed) -> vals::Ospeedr {
         match self {
             Speed::Low => vals::Ospeedr::LOWSPEED,
             Speed::Medium => vals::Ospeedr::MEDIUMSPEED,
-            // #[cfg(not(syscfg_f0))]
+            #[cfg(not(any()))]
             Speed::High => vals::Ospeedr::HIGHSPEED,
             Speed::VeryHigh => vals::Ospeedr::VERYHIGHSPEED,
         }
@@ -264,6 +437,17 @@ impl<'d> Input<'d> {
         Self { pin }
     }
 
+    /// Create a GPIO input driver from an existing [`Flex`] pin.
+    ///
+    /// This is useful when a pin was previously used in bidirectional mode and
+    /// needs to be converted to a typed input driver without re-acquiring the
+    /// peripheral token. The pin should already be configured as an input via
+    /// [`Flex::set_as_input()`].
+    #[inline]
+    pub const fn from_flex(pin: Flex<'d>) -> Self {
+        Self { pin }
+    }
+
     /// Get whether the pin input level is high.
     #[inline]
     pub fn is_high(&self) -> bool {
@@ -278,8 +462,17 @@ impl<'d> Input<'d> {
 
     /// Get the current pin input level.
     #[inline]
-    pub fn get_level(&self) -> Level {
-        self.pin.get_level()
+    pub fn level(&self) -> Level {
+        self.pin.level()
+    }
+
+    /// Give up the pin, leaving it configured.
+    ///
+    /// Dropping disconnects the pin, this doesn't. The pin keeps its configuration after the
+    /// borrow it came from ends.
+    #[inline]
+    pub fn persist(self) {
+        self.pin.persist()
     }
 }
 
@@ -315,7 +508,7 @@ impl From<Level> for bool {
 ///
 /// Note that pins will **return to their floating state** when `Output` is dropped.
 /// If pins should retain their state indefinitely, either keep ownership of the
-/// `Output`, or pass it to [`core::mem::forget`].
+/// `Output`, or call [`Output::persist()`].
 pub struct Output<'d> {
     pub(crate) pin: Flex<'d>,
 }
@@ -365,8 +558,8 @@ impl<'d> Output<'d> {
 
     /// What level output is set to
     #[inline]
-    pub fn get_output_level(&self) -> Level {
-        self.pin.get_output_level()
+    pub fn output_level(&self) -> Level {
+        self.pin.output_level()
     }
 
     /// Toggle pin output
@@ -374,13 +567,22 @@ impl<'d> Output<'d> {
     pub fn toggle(&mut self) {
         self.pin.toggle();
     }
+
+    /// Give up the pin, leaving it configured.
+    ///
+    /// Dropping disconnects the pin, this doesn't. The pin keeps its configuration after the
+    /// borrow it came from ends.
+    #[inline]
+    pub fn persist(self) {
+        self.pin.persist()
+    }
 }
 
 /// GPIO output open-drain driver.
 ///
 /// Note that pins will **return to their floating state** when `OutputOpenDrain` is dropped.
 /// If pins should retain their state indefinitely, either keep ownership of the
-/// `OutputOpenDrain`, or pass it to [`core::mem::forget`].
+/// `OutputOpenDrain`, or call [`OutputOpenDrain::persist()`].
 pub struct OutputOpenDrain<'d> {
     pub(crate) pin: Flex<'d>,
 }
@@ -401,6 +603,7 @@ impl<'d> OutputOpenDrain<'d> {
     /// Create a new GPIO open drain output driver for a [Pin] with the provided [Level], [Speed]
     /// and [Pull].
     #[inline]
+    #[cfg(gpio_v1)]
     pub fn new_pull(
         pin: Peri<'d, impl Pin>,
         initial_output: Level,
@@ -430,8 +633,8 @@ impl<'d> OutputOpenDrain<'d> {
 
     /// Get the current pin input level.
     #[inline]
-    pub fn get_level(&self) -> Level {
-        self.pin.get_level()
+    pub fn level(&self) -> Level {
+        self.pin.level()
     }
 
     /// Set the output as high.
@@ -466,14 +669,23 @@ impl<'d> OutputOpenDrain<'d> {
 
     /// Get the current output level.
     #[inline]
-    pub fn get_output_level(&self) -> Level {
-        self.pin.get_output_level()
+    pub fn output_level(&self) -> Level {
+        self.pin.output_level()
     }
 
     /// Toggle pin output
     #[inline]
     pub fn toggle(&mut self) {
         self.pin.toggle()
+    }
+
+    /// Give up the pin, leaving it configured.
+    ///
+    /// Dropping disconnects the pin, this doesn't. The pin keeps its configuration after the
+    /// borrow it came from ends.
+    #[inline]
+    pub fn persist(self) {
+        self.pin.persist()
     }
 }
 
@@ -488,6 +700,15 @@ pub enum OutputType {
 }
 
 impl OutputType {
+    #[cfg(any())]
+    const fn to_cnf_out(self) -> vals::CnfOut {
+        match self {
+            OutputType::PushPull => vals::CnfOut::ALTPUSHPULL,
+            OutputType::OpenDrain => vals::CnfOut::ALTOPENDRAIN,
+        }
+    }
+
+    #[cfg(gpio_v1)]
     const fn to_ot(self) -> vals::Ot {
         match self {
             OutputType::PushPull => vals::Ot::PUSHPULL,
@@ -498,12 +719,57 @@ impl OutputType {
 
 /// Alternate function type settings.
 #[derive(Copy, Clone)]
+#[cfg(any())]
+pub struct AfType {
+    mode: vals::Mode,
+    cnf: u8,
+    pull: Pull,
+}
+
+#[cfg(any())]
+impl AfType {
+    /// Input with optional pullup or pulldown.
+    pub const fn input(pull: Pull) -> Self {
+        let cnf_in = match pull {
+            Pull::Up | Pull::Down => vals::CnfIn::PULL,
+            Pull::None => vals::CnfIn::FLOATING,
+        };
+        Self {
+            mode: vals::Mode::INPUT,
+            cnf: cnf_in.to_bits(),
+            pull,
+        }
+    }
+
+    /// Output with output type and speed and no pull-up or pull-down.
+    pub const fn output(output_type: OutputType, speed: Speed) -> Self {
+        Self {
+            mode: speed.to_mode(),
+            cnf: output_type.to_cnf_out().to_bits(),
+            pull: Pull::None,
+        }
+    }
+
+    /// Output with output type, speed and pull-up or pull-down;
+    pub const fn output_pull(output_type: OutputType, speed: Speed, pull: Pull) -> Self {
+        Self {
+            mode: speed.to_mode(),
+            cnf: output_type.to_cnf_out().to_bits(),
+            pull,
+        }
+    }
+}
+
+/// Alternate function type settings.
+#[derive(Copy, Clone)]
+#[cfg(gpio_v1)]
 pub struct AfType {
     pupdr: vals::Pupdr,
     ot: vals::Ot,
     ospeedr: vals::Ospeedr,
 }
 
+#[cfg(gpio_v1)]
 impl AfType {
     /// Input with optional pullup or pulldown.
     pub const fn input(pull: Pull) -> Self {
@@ -529,82 +795,147 @@ impl AfType {
     }
 }
 
-#[inline(never)]
-fn set_as_af(pin_port: u8, af_num: u8, af_type: AfType) {
-    let pin = unsafe { AnyPin::steal(pin_port) };
-    let r = pin.block();
-    let n = pin._pin() as usize;
+#[cfg(afio)]
+/// Holds the AFIO remap value for a peripheral's pin
+pub struct AfioRemap<const V: u8>;
 
-    r.afr(n / 8).modify(|w| w.set_afr(n % 8, af_num));
-    r.pupdr().modify(|w| w.set_pupdr(n, af_type.pupdr));
-    r.otyper().modify(|w| w.set_ot(n, af_type.ot));
-    r.ospeedr().modify(|w| w.set_ospeedr(n, af_type.ospeedr));
-    r.moder().modify(|w| w.set_moder(n, vals::Moder::ALTERNATE));
-}
+#[cfg(afio)]
+/// Holds the AFIO remap value for a peripheral's pin
+pub struct AfioRemapBool<const V: bool>;
 
-#[inline(never)]
-fn set_as_analog(pin_port: u8) {
-    let pin = unsafe { AnyPin::steal(pin_port) };
-    let r = pin.block();
-    let n = pin._pin() as usize;
+#[cfg(afio)]
+/// Placeholder for a peripheral's pin which cannot be remapped via AFIO.
+pub struct AfioRemapNotApplicable;
 
-    r.moder().modify(|w| w.set_moder(n, vals::Moder::ANALOG));
-}
+/// GPIO pin number: `port_num * 16 + pin_num`, where `port_num` is 0 for port `A`, 1 for port `B`, etc.
+///
+/// This is plain data, it does not claim ownership of the pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PinNumber(u8);
 
-// #[inline(never)]
-// fn get_pull(pin_port: u8) -> Pull {
-//     let pin = unsafe { AnyPin::steal(pin_port) };
-//     let r = pin.block();
-//     let n = pin._pin() as usize;
-
-//     return match r.pupdr().read().pupdr(n) {
-//         vals::Pupdr::FLOATING => Pull::None,
-//         vals::Pupdr::PULLDOWN => Pull::Down,
-//         vals::Pupdr::PULLUP => Pull::Up,
-//         vals::Pupdr::_RESERVED_3 => Pull::None,
-//     };
-// }
-
-pub(crate) trait SealedPin {
-    fn pin_port(&self) -> u8;
-
+impl PinNumber {
     #[inline]
-    fn _pin(&self) -> u8 {
-        self.pin_port() % 16
+    pub(crate) const fn new(pin_port: u8) -> Self {
+        Self(pin_port)
+    }
+
+    /// Number of the pin within the port (0..15)
+    #[inline]
+    pub(crate) const fn pin(self) -> u8 {
+        self.0 % 16
+    }
+
+    /// Port of the pin
+    #[inline]
+    pub(crate) const fn port(self) -> u8 {
+        self.0 / 16
     }
 
     #[inline]
-    fn _port(&self) -> u8 {
-        self.pin_port() / 16
-    }
-
-    #[inline]
-    fn block(&self) -> gpio::Gpio {
-        pac::GPIO(self._port() as _)
+    pub(crate) fn block(self) -> gpio::Gpio {
+        crate::pac::GPIO(self.port() as _)
     }
 
     /// Set the output as high.
     #[inline]
-    fn set_high(&self) {
-        let n = self._pin() as _;
+    pub(crate) fn set_high(self) {
+        let n = self.pin() as _;
         self.block().bsrr().write(|w| w.set_bs(n, true));
     }
 
     /// Set the output as low.
     #[inline]
-    fn set_low(&self) {
-        let n = self._pin() as _;
-        self.block().brr().write(|w| w.set_br(n, true));
+    pub(crate) fn set_low(self) {
+        let n = self.pin() as _;
+        self.block().bsrr().write(|w| w.set_br(n, true));
     }
 
-    #[inline]
-    fn set_as_af(&self, af_num: u8, af_type: AfType) {
-        set_as_af(self.pin_port(), af_num, af_type)
+    #[inline(never)]
+    #[cfg(any())]
+    pub(crate) fn set_as_af(self, af_type: AfType) {
+        let r = self.block();
+        let n = self.pin() as usize;
+
+        r.cr(n / 8).modify(|w| {
+            w.set_mode(n % 8, af_type.mode);
+            // note that we are writing the CNF field, which is exposed as both `cnf_in` and `cnf_out`
+            // in the PAC. the choice of `cnf_in` instead of `cnf_out` in this code is arbitrary and
+            // does not affect the result.
+            w.set_cnf_in(n % 8, vals::CnfIn::FROM_bits(af_type.cnf));
+        });
+
+        match af_type.pull {
+            Pull::Up => r.bsrr().write(|w| w.set_bs(n, true)),
+            Pull::Down => r.bsrr().write(|w| w.set_br(n, true)),
+            Pull::None => {}
+        }
     }
 
-    #[inline]
-    fn set_as_analog(&self) {
-        set_as_analog(self.pin_port());
+    #[inline(never)]
+    #[cfg(gpio_v1)]
+    pub(crate) fn set_as_af(self, af_num: u8, af_type: AfType) {
+        let r = self.block();
+        let n = self.pin() as usize;
+
+        r.afr(n / 8).modify(|w| w.set_afr(n % 8, af_num));
+        r.pupdr().modify(|w| w.set_pupdr(n, af_type.pupdr));
+        r.otyper().modify(|w| w.set_ot(n, af_type.ot));
+        r.ospeedr().modify(|w| w.set_ospeedr(n, af_type.ospeedr));
+        r.moder().modify(|w| w.set_moder(n, vals::Moder::ALTERNATE));
+    }
+
+    #[inline(never)]
+    #[cfg(gpio_v1)]
+    pub(crate) fn set_speed(self, speed: Speed) {
+        let r = self.block();
+        let n = self.pin() as usize;
+
+        r.ospeedr().modify(|w| w.set_ospeedr(n, speed.to_ospeedr()));
+    }
+
+    #[inline(never)]
+    pub(crate) fn set_as_analog(self) {
+        let r = self.block();
+        let n = self.pin() as usize;
+
+        #[cfg(any())]
+        r.cr(n / 8).modify(|w| {
+            w.set_mode(n % 8, vals::Mode::INPUT);
+            w.set_cnf_in(n % 8, vals::CnfIn::ANALOG);
+        });
+
+        #[cfg(gpio_v1)]
+        {
+            #[cfg(any())]
+            r.ascr().modify(|w| w.set_asc(n, true));
+            r.moder().modify(|w| w.set_moder(n, vals::Moder::ANALOG));
+        }
+    }
+
+    #[inline(never)]
+    fn get_pull(self) -> Pull {
+        let r = self.block();
+        let n = self.pin() as usize;
+
+        #[cfg(any())]
+        return match r.cr(n / 8).read().mode(n % 8) {
+            vals::Mode::INPUT => match r.cr(n / 8).read().cnf_in(n % 8) {
+                vals::CnfIn::PULL => match r.odr().read().odr(n) {
+                    vals::Odr::LOW => Pull::Down,
+                    vals::Odr::HIGH => Pull::Up,
+                },
+                _ => Pull::None,
+            },
+            _ => Pull::None,
+        };
+
+        #[cfg(gpio_v1)]
+        return match r.pupdr().read().pupdr(n) {
+            vals::Pupdr::FLOATING => Pull::None,
+            vals::Pupdr::PULLDOWN => Pull::Down,
+            vals::Pupdr::PULLUP => Pull::Up,
+            vals::Pupdr::_RESERVED_3 => Pull::None,
+        };
     }
 
     /// Set the pin as "disconnected", ie doing nothing and consuming the lowest
@@ -615,87 +946,62 @@ pub(crate) trait SealedPin {
     ///
     /// Note that this also disables the internal weak pull-up and pull-down resistors.
     #[inline]
-    fn set_as_disconnected(&self) {
+    pub(crate) fn set_as_disconnected(self) {
         self.set_as_analog();
     }
 
-    // /// Get the pull-up configuration.
-    // #[inline]
-    // fn pull(&self) -> Pull {
-    //     critical_section::with(|_| get_pull(self.pin_port()))
-    // }
+    /// Get the pull-up configuration.
+    #[allow(unused)]
+    #[inline]
+    pub(crate) fn pull(self) -> Pull {
+        critical_section::with(|_| self.get_pull())
+    }
+}
+
+impl core::fmt::Display for PinNumber {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let port = char::from(b'A' + self.port());
+        let pin = self.pin();
+        write!(f, "P{port}{pin}")
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for PinNumber {
+    fn format(&self, f: defmt::Formatter) {
+        let port = char::from(b'A' + self.port());
+        let pin = self.pin();
+        defmt::write!(f, "P{}{}", port, pin)
+    }
+}
+
+pub(crate) trait SealedPin {
+    fn pin_number(&self) -> PinNumber;
+}
+
+#[cfg(feature = "exti")]
+/// Pin that can be used to configure an [ExtiInput](crate::exti::ExtiInput).
+#[allow(private_bounds)]
+pub trait ExtiPin: PeripheralType + SealedPin {
+    /// EXTI channel assigned to this pin.
+    ///
+    /// For example, PC4 uses EXTI4.
+    type ExtiChannel: crate::exti::Channel;
 }
 
 /// GPIO pin trait.
 #[allow(private_bounds)]
-pub trait Pin: PeripheralType + Into<AnyPin> + SealedPin + Sized + 'static {
-    /// EXTI channel assigned to this pin.
-    ///
-    /// For example, PC4 uses EXTI4.
-    #[cfg(feature = "exti")]
-    type ExtiChannel: crate::exti::Channel;
-
+pub trait Pin: PeripheralType + SealedPin + Sized + 'static {
     /// Number of the pin within the port (0..31)
     #[inline]
     fn pin(&self) -> u8 {
-        self._pin()
+        self.pin_number().pin()
     }
 
     /// Port of the pin
     #[inline]
     fn port(&self) -> u8 {
-        self._port()
-    }
-
-    /// Type-erase (degrade) this pin into an `AnyPin`.
-    ///
-    /// This converts pin singletons (`PA5`, `PB6`, ...), which
-    /// are all different types, into the same type. It is useful for
-    /// creating arrays of pins, or avoiding generics.
-    #[inline]
-    fn degrade(self) -> AnyPin {
-        AnyPin {
-            pin_port: self.pin_port(),
-        }
-    }
-}
-
-/// Type-erased GPIO pin
-pub struct AnyPin {
-    pin_port: u8,
-}
-
-impl AnyPin {
-    /// Unsafely create an `AnyPin` from a pin+port number.
-    ///
-    /// `pin_port` is `port_num * 16 + pin_num`, where `port_num` is 0 for port `A`, 1 for port `B`, etc...
-    #[inline]
-    pub unsafe fn steal(pin_port: u8) -> Self {
-        Self { pin_port }
-    }
-
-    #[inline]
-    fn _port(&self) -> u8 {
-        self.pin_port / 16
-    }
-
-    // /// Get the GPIO register block for this pin.
-    // #[cfg(feature = "unstable-pac")]
-    // #[inline]
-    // pub fn block(&self) -> gpio::Gpio {
-    //     pac::GPIO(self._port() as _)
-    // }
-}
-
-impl_peripheral!(AnyPin);
-impl Pin for AnyPin {
-    #[cfg(feature = "exti")]
-    type ExtiChannel = crate::exti::AnyChannel;
-}
-impl SealedPin for AnyPin {
-    #[inline]
-    fn pin_port(&self) -> u8 {
-        self.pin_port
+        self.pin_number().port()
     }
 }
 
@@ -704,30 +1010,26 @@ impl SealedPin for AnyPin {
 foreach_pin!(
     ($pin_name:ident, $port_name:ident, $port_num:expr, $pin_num:expr, $exti_ch:ident) => {
         impl Pin for peripherals::$pin_name {
-            #[cfg(feature = "exti")]
+        }
+        #[cfg(feature = "exti")]
+        impl ExtiPin for peripherals::$pin_name {
             type ExtiChannel = peripherals::$exti_ch;
         }
         impl SealedPin for peripherals::$pin_name {
             #[inline]
-            fn pin_port(&self) -> u8 {
-                $port_num * 16 + $pin_num
-            }
-        }
-
-        impl From<peripherals::$pin_name> for AnyPin {
-            fn from(x: peripherals::$pin_name) -> Self {
-                x.degrade()
+            fn pin_number(&self) -> PinNumber {
+                PinNumber::new($port_num * 16 + $pin_num)
             }
         }
     };
 );
 
-pub(crate) unsafe fn init(_cs: CriticalSection) { unsafe {
-    // #[cfg(afio)]
-    // crate::rcc::enable_and_reset_with_cs::<crate::peripherals::AFIO>(_cs);
+pub(crate) unsafe fn init(_cs: CriticalSection) {
+    #[cfg(afio)]
+    crate::rcc::enable_and_reset_with_cs::<crate::peripherals::AFIO>(_cs);
 
     crate::_generated::init_gpio();
-}}
+}
 
 impl<'d> embedded_hal_02::digital::v2::InputPin for Input<'d> {
     type Error = Infallible;
@@ -906,12 +1208,14 @@ impl<'d> embedded_hal_1::digital::ErrorType for Output<'d> {
 impl<'d> embedded_hal_1::digital::OutputPin for Output<'d> {
     #[inline]
     fn set_high(&mut self) -> Result<(), Self::Error> {
-        Ok(self.set_high())
+        self.set_high();
+        Ok(())
     }
 
     #[inline]
     fn set_low(&mut self) -> Result<(), Self::Error> {
-        Ok(self.set_low())
+        self.set_low();
+        Ok(())
     }
 }
 
@@ -947,12 +1251,14 @@ impl<'d> embedded_hal_1::digital::InputPin for OutputOpenDrain<'d> {
 impl<'d> embedded_hal_1::digital::OutputPin for OutputOpenDrain<'d> {
     #[inline]
     fn set_high(&mut self) -> Result<(), Self::Error> {
-        Ok(self.set_high())
+        self.set_high();
+        Ok(())
     }
 
     #[inline]
     fn set_low(&mut self) -> Result<(), Self::Error> {
-        Ok(self.set_low())
+        self.set_low();
+        Ok(())
     }
 }
 
@@ -984,12 +1290,14 @@ impl<'d> embedded_hal_1::digital::InputPin for Flex<'d> {
 impl<'d> embedded_hal_1::digital::OutputPin for Flex<'d> {
     #[inline]
     fn set_high(&mut self) -> Result<(), Self::Error> {
-        Ok(self.set_high())
+        self.set_high();
+        Ok(())
     }
 
     #[inline]
     fn set_low(&mut self) -> Result<(), Self::Error> {
-        Ok(self.set_low())
+        self.set_low();
+        Ok(())
     }
 }
 
