@@ -14,26 +14,63 @@ pub use py32_metapac as pac;
 
 /// Operating modes for peripherals.
 pub mod mode {
-    trait SealedMode {}
+    use core::marker::PhantomData;
+
+    use crate::interrupt::typelevel::{Binding, Handler, Interrupt};
+
+    /// Interrupt Handler with bindings autoimplemented for all Irq structs.
+    #[derive(Clone, Copy)]
+    pub struct NoHandler<I: Interrupt> {
+        _marker: PhantomData<I>,
+    }
+
+    impl<I: Interrupt> Handler<I> for NoHandler<I> {
+        unsafe fn on_interrupt() {}
+    }
+
+    unsafe impl<T: Copy, I: Interrupt> Binding<I, NoHandler<I>> for T {}
+
+    pub(crate) trait SealedMode {
+        #[allow(dead_code)]
+        const ASYNC: bool;
+        /// `T` in blocking mode, `()` in async mode.
+        #[allow(dead_code)]
+        type IfBlocking<T>;
+        /// `T` in async mode, `()` in blocking mode.
+        #[allow(dead_code)]
+        type IfAsync<T>;
+        /// `Some(v)` in async mode, `None` in blocking mode.
+        #[allow(dead_code)]
+        fn if_async_ref<T>(v: &Self::IfAsync<T>) -> Option<&T>;
+    }
 
     /// Operating mode for a peripheral.
     #[allow(private_bounds)]
     pub trait Mode: SealedMode {}
 
     macro_rules! impl_mode {
-        ($name:ident) => {
-            impl SealedMode for $name {}
+        ($name:ident, $async: expr, $if_blocking:ty, $if_async:ty, |$v:ident| $if_async_ref:expr) => {
+            impl SealedMode for $name {
+                const ASYNC: bool = $async;
+                type IfBlocking<T> = $if_blocking;
+                type IfAsync<T> = $if_async;
+                fn if_async_ref<T>($v: &Self::IfAsync<T>) -> Option<&T> {
+                    $if_async_ref
+                }
+            }
             impl Mode for $name {}
         };
     }
 
     /// Blocking mode.
+    #[derive(Clone, Copy)]
     pub struct Blocking;
     /// Async mode.
+    #[derive(Clone, Copy)]
     pub struct Async;
 
-    impl_mode!(Blocking);
-    impl_mode!(Async);
+    impl_mode!(Blocking, false, T, (), |_v| None);
+    impl_mode!(Async, true, (), T, |v| Some(v));
 }
 
 #[cfg(adc)]
