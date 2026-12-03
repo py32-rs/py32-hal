@@ -634,6 +634,10 @@ pub struct Transfer<'a> {
 }
 
 impl<'a> Transfer<'a> {
+    pub(crate) unsafe fn unchecked_extend_lifetime(self) -> Transfer<'static> {
+        unsafe { core::mem::transmute(self) }
+    }
+
     /// Request the transfer to pause, keeping the existing configuration for this channel.
     ///
     /// To resume the transfer, call [`request_resume`](Self::request_resume) again.

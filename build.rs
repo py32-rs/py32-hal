@@ -24,6 +24,7 @@ fn main() {
     let mut cfgs = common::CfgSet::new();
     common::set_target_cfgs(&mut cfgs);
     cfgs.declare("afio");
+    cfgs.declare_all(&["timer_v2", "timer_v3", "gpio_v2", "dfsdm"]);
     cfgs.declare_all(&["usart_v3", "usart_v4"]);
     println!(r#"cargo:rustc-check-cfg=cfg(feature, values("low-power"))"#);
 
@@ -606,7 +607,10 @@ fn main() {
                     .fields
                     .iter()
                     .find(|i| i.name.eq_ignore_ascii_case(reg.field))
-                    .expect(&format!("field {} not found in register {}", reg.field, reg.register))
+                    .expect(&format!(
+                        "field {} not found in register {}",
+                        reg.field, reg.register
+                    ))
                     .bit_offset;
                 let BitOffset::Regular(bit_offset) = bit_offset else {
                     panic!("cursed bit offset")
@@ -1043,21 +1047,21 @@ fn main() {
         (("fmc", "CLK"), quote!(crate::fmc::ClkPin)),
         (("fmc", "BA0"), quote!(crate::fmc::BA0Pin)),
         (("fmc", "BA1"), quote!(crate::fmc::BA1Pin)),
-        (("timer", "CH1"), quote!(crate::timer::Channel1Pin)),
-        (("timer", "CH1N"), quote!(crate::timer::Channel1ComplementaryPin)),
-        (("timer", "CH2"), quote!(crate::timer::Channel2Pin)),
-        (("timer", "CH2N"), quote!(crate::timer::Channel2ComplementaryPin)),
-        (("timer", "CH3"), quote!(crate::timer::Channel3Pin)),
-        (("timer", "CH3N"), quote!(crate::timer::Channel3ComplementaryPin)),
-        (("timer", "CH4"), quote!(crate::timer::Channel4Pin)),
-        (("timer", "CH4N"), quote!(crate::timer::Channel4ComplementaryPin)),
+        (("timer", "CH1"), quote!(crate::timer::TimerPin<Ch1>)),
+        (("timer", "CH1N"), quote!(crate::timer::TimerComplementaryPin<Ch1>)),
+        (("timer", "CH2"), quote!(crate::timer::TimerPin<Ch2>)),
+        (("timer", "CH2N"), quote!(crate::timer::TimerComplementaryPin<Ch2>)),
+        (("timer", "CH3"), quote!(crate::timer::TimerPin<Ch3>)),
+        (("timer", "CH3N"), quote!(crate::timer::TimerComplementaryPin<Ch3>)),
+        (("timer", "CH4"), quote!(crate::timer::TimerPin<Ch4>)),
+        (("timer", "CH4N"), quote!(crate::timer::TimerComplementaryPin<Ch4>)),
         (("timer", "ETR"), quote!(crate::timer::ExternalTriggerPin)),
-        (("timer", "BKIN"), quote!(crate::timer::BreakInputPin)),
-        (("timer", "BKIN_COMP1"), quote!(crate::timer::BreakInputComparator1Pin)),
-        (("timer", "BKIN_COMP2"), quote!(crate::timer::BreakInputComparator2Pin)),
-        (("timer", "BKIN2"), quote!(crate::timer::BreakInput2Pin)),
-        (("timer", "BKIN2_COMP1"), quote!(crate::timer::BreakInput2Comparator1Pin)),
-        (("timer", "BKIN2_COMP2"), quote!(crate::timer::BreakInput2Comparator2Pin)),
+        (("timer", "BKIN"), quote!(crate::timer::BreakInputPin<BkIn1>)),
+        (("timer", "BKIN_COMP1"), quote!(crate::timer::BreakInputComparator1Pin<BkIn1>)),
+        (("timer", "BKIN_COMP2"), quote!(crate::timer::BreakInputComparator2Pin<BkIn1>)),
+        (("timer", "BKIN2"), quote!(crate::timer::BreakInputPin<BkIn2>)),
+        (("timer", "BKIN2_COMP1"), quote!(crate::timer::BreakInputComparator1Pin<BkIn2>)),
+        (("timer", "BKIN2_COMP2"), quote!(crate::timer::BreakInputComparator2Pin<BkIn2>)),
         (("hrtim", "CHA1"), quote!(crate::hrtim::ChannelAPin)),
         (("hrtim", "CHA2"), quote!(crate::hrtim::ChannelAComplementaryPin)),
         (("hrtim", "CHB1"), quote!(crate::hrtim::ChannelBPin)),
@@ -1286,14 +1290,14 @@ fn main() {
         // (("octospi", "OCTOSPI1"), quote!(crate::ospi::OctoDma)),
         // (("dac", "CH1"), quote!(crate::dac::DacDma1)),
         // (("dac", "CH2"), quote!(crate::dac::DacDma2)),
-        // (("timer", "UP"), quote!(crate::timer::UpDma)),
+        (("timer", "UP"), quote!(crate::timer::UpDma)),
         // (("hash", "IN"), quote!(crate::hash::Dma)),
         // (("cryp", "IN"), quote!(crate::cryp::DmaIn)),
         // (("cryp", "OUT"), quote!(crate::cryp::DmaOut)),
-        // (("timer", "CH1"), quote!(crate::timer::Ch1Dma)),
-        // (("timer", "CH2"), quote!(crate::timer::Ch2Dma)),
-        // (("timer", "CH3"), quote!(crate::timer::Ch3Dma)),
-        // (("timer", "CH4"), quote!(crate::timer::Ch4Dma)),
+        (("timer", "CH1"), quote!(crate::timer::Dma<Ch1>)),
+        (("timer", "CH2"), quote!(crate::timer::Dma<Ch2>)),
+        (("timer", "CH3"), quote!(crate::timer::Dma<Ch3>)),
+        (("timer", "CH4"), quote!(crate::timer::Dma<Ch4>)),
         // (("cordic", "WRITE"), quote!(crate::cordic::WriteDma)), // FIXME: stm32u5a crash on Cordic driver
         // (("cordic", "READ"), quote!(crate::cordic::ReadDma)),   // FIXME: stm32u5a crash on Cordic driver
     ]
@@ -1360,6 +1364,22 @@ fn main() {
     let triggers: HashMap<_, _> = [
         // (kind, signal) => trait
         (("dac", "DAC_CHX_TRG"), quote!(crate::dac::ChannelTrigger)),
+        (
+            ("timer", "TIMX_TI1_IN"),
+            quote!(crate::timer::TimerInputTrigger<Ch1>),
+        ),
+        (
+            ("timer", "TIMX_TI2_IN"),
+            quote!(crate::timer::TimerInputTrigger<Ch2>),
+        ),
+        (
+            ("timer", "TIMX_TI3_IN"),
+            quote!(crate::timer::TimerInputTrigger<Ch3>),
+        ),
+        (
+            ("timer", "TIMX_TI4_IN"),
+            quote!(crate::timer::TimerInputTrigger<Ch4>),
+        ),
     ]
     .into();
 
@@ -1508,7 +1528,11 @@ fn main() {
 
     // // ========
     // // Write peripheral_interrupts module.
-    let exti_port_f: u8 = if METADATA.peripherals.iter().any(|p| p.name == "GPIOC") { 3 } else { 2 };
+    let exti_port_f: u8 = if METADATA.peripherals.iter().any(|p| p.name == "GPIOC") {
+        3
+    } else {
+        2
+    };
     g.extend(quote!(pub(crate) const EXTI_PORT_F: u8 = #exti_port_f;));
     let mut mt = TokenStream::new();
     for p in METADATA.peripherals {
@@ -1681,7 +1705,8 @@ fn main() {
 
         let name = format_ident!("{}", ch.name);
 
-        let irq_name = dma_ch_to_irq.get(ch.name)
+        let irq_name = dma_ch_to_irq
+            .get(ch.name)
             .unwrap_or_else(|| panic!("missing DMA interrupt for {}", ch.name));
         let irq = format_ident!("{}", irq_name);
         g.extend(quote!(dma_channel_impl!(#name, crate::interrupt::typelevel::#irq);));
@@ -1804,7 +1829,7 @@ fn main() {
         }
 
         let len = chip_name.len();
-        
+
         // Extract Flash Size (Always the last 1 character)
         // E.g., "5" from "py32f002ax5" or "py32f002af15"
         let flashsize = &chip_name[len - 1..];
@@ -1812,17 +1837,21 @@ fn main() {
         // Extract Package
         // Rule: If the 2nd-to-last character is 'x', the package string length is 1 ('x').
         // Otherwise, it is a 2-character package (e.g., 'f1', 'c1', 'k2').
-        let package_len = if chip_name.as_bytes()[len - 2] == b'x' { 1 } else { 2 };
-        let package = &chip_name[len - 1 - package_len .. len - 1];
+        let package_len = if chip_name.as_bytes()[len - 2] == b'x' {
+            1
+        } else {
+            2
+        };
+        let package = &chip_name[len - 1 - package_len..len - 1];
 
         // Extract Series
         // Rule: The prefix remaining after dropping Flash and Package.
         // E.g., "py32f002a" (len=9) or "py32f030" (len=8)
-        let series = &chip_name[.. len - 1 - package_len];
+        let series = &chip_name[..len - 1 - package_len];
 
-        cfgs.push(chip_name[..6].to_owned());          // Family (e.g., py32f0)
-        cfgs.push(series.to_owned());                  // Series (e.g., py32f002a)
-        cfgs.push(format!("package_{}", package));     // Package (e.g., package_x, package_f1)
+        cfgs.push(chip_name[..6].to_owned()); // Family (e.g., py32f0)
+        cfgs.push(series.to_owned()); // Series (e.g., py32f002a)
+        cfgs.push(format!("package_{}", package)); // Package (e.g., package_x, package_f1)
         cfgs.push(format!("flashsize_{}", flashsize)); // Flash Size (e.g., flashsize_5)
 
         // cfgs.push(format!("{}x", &chip_name[..8])); // stm32f42x
