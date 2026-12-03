@@ -272,3 +272,12 @@ impl<'a> defmt::Format for Bytes<'a> {
         defmt::write!(fmt, "{:02x}", self.0)
     }
 }
+
+#[cfg(feature = "defmt")]
+pub trait Debuggable: Debug + defmt::Format {}
+#[cfg(feature = "defmt")]
+impl<T: Debug + defmt::Format> Debuggable for T {}
+#[cfg(not(feature = "defmt"))]
+pub trait Debuggable: Debug {}
+#[cfg(not(feature = "defmt"))]
+impl<T: Debug> Debuggable for T {}

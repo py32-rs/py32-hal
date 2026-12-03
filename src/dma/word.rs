@@ -35,6 +35,10 @@ pub trait Word: SealedWord + Default + Copy + 'static {
     fn size() -> WordSize;
     /// Amount of bits of this word size.
     fn bits() -> usize;
+    /// Maximum value of this type.
+    fn max() -> usize {
+        1_usize.unbounded_shl(Self::bits() as u32).wrapping_sub(1)
+    }
 }
 
 macro_rules! impl_word {
