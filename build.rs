@@ -260,11 +260,36 @@ fn main() {
         _ => panic!("unknown time_driver {:?}", time_driver),
     };
 
+    cfgs.declare_all(&["time_driver_16bit", "time_driver_32bit"]);
+    let mut time_driver_irqs = BTreeSet::new();
     if !time_driver_singleton.is_empty() {
+        let p = METADATA
+            .peripherals
+            .iter()
+            .find(|p| p.name == time_driver_singleton)
+            .expect("selected time-driver timer is not available on this chip");
+        let regs = p.registers.as_ref().unwrap();
+        // PY32 TIM15 metadata uses TIM_1CH_CMP despite exposing CH2.
+        assert!(
+            p.pins.iter().any(|pin| pin.signal == "CH2"),
+            "time-driver requires at least two capture/compare channels"
+        );
+        cfgs.enable(if regs.block == "TIM_GP32" {
+            "time_driver_32bit"
+        } else {
+            "time_driver_16bit"
+        });
         cfgs.enable(format!(
             "time_driver_{}",
             time_driver_singleton.to_lowercase()
         ));
+        for irq in p
+            .interrupts
+            .iter()
+            .filter(|i| matches!(i.signal, "CC" | "UP" | "GLOBAL"))
+        {
+            time_driver_irqs.insert(irq.interrupt);
+        }
     }
     for tim in [
         "tim1", "tim2", "tim3", "tim4", "tim5", "tim8", "tim9", "tim12", "tim15", "tim20", "tim21",
@@ -309,6 +334,19 @@ fn main() {
             )*
         );
     });
+
+    if !time_driver_singleton.is_empty() {
+        let ident = format_ident!("{}", time_driver_singleton);
+        g.extend(quote! { pub(crate) type TimeDriverPeripheral = crate::peripherals::#ident; });
+        for irq in time_driver_irqs {
+            let irq = format_ident!("{}", irq);
+            g.extend(quote! {
+                #[cfg(feature = "rt")]
+                #[interrupt]
+                fn #irq() { crate::time_driver::get_driver().on_interrupt(); }
+            });
+        }
+    }
 
     // ========
     // Generate FLASH regions
