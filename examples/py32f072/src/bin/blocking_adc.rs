@@ -34,7 +34,7 @@ async fn main(_spawner: Spawner) {
     let mut vrefint = adc.enable_vrefint();
 
     loop {
-        let vrefint_sample = adc.blocking_read(&mut vrefint, SampleTime::CYCLES134_5);
+        let vrefint_sample = adc.blocking_read(&mut vrefint, SampleTime::CYCLES239_5);
         let v = adc.blocking_read(&mut pin, SampleTime::CYCLES134_5);
         info!("value: {}", v);
         info!("vrefint_sample: {}", vrefint_sample);
