@@ -1,268 +1,290 @@
-// The following code is modified from embassy-stm32
-// https://github.com/embassy-rs/embassy/tree/main/embassy-stm32
-// Special thanks to the Embassy Project and its contributors for their work!
-
-use core::future::poll_fn;
-use core::marker::PhantomData;
-use core::task::Poll;
-
-use embassy_hal_internal::Peri;
-use py32_metapac::adc::vals::Ckmode;
+use core::sync::atomic::Ordering;
 
 use super::blocking_delay_us;
-use crate::adc::{Adc, AdcChannel, Instance, Resolution, SampleTime};
-use crate::interrupt::typelevel::Interrupt;
-use crate::peripherals::ADC1;
-use crate::{interrupt, rcc};
+use super::{
+    AdcRegs, Clock, Config, ConversionMode, InternalChannel, Resolution, State, WatchdogChannels,
+};
+use crate::pac::adc::Adc;
+use crate::pac::adc::vals::{Awdsgl, Ckmode, Exten, Scandir};
+use crate::time::Hertz;
 
-pub const VDDA_CALIB_MV: u32 = 3300;
-pub const VREF_INT: u32 = 1200;
+#[cfg(adc_v1)]
+const MAX_ADC_CLOCK: u32 = 16_000_000;
+#[cfg(adc_v1b)]
+const MAX_ADC_CLOCK: u32 = 12_000_000;
+#[cfg(adc_v1)]
+const AUTO_ADC_CLOCK: u32 = MAX_ADC_CLOCK;
+#[cfg(adc_v1b)]
+const AUTO_ADC_CLOCK: u32 = 6_000_000;
 
-/// Interrupt handler.
-pub struct InterruptHandler<T: Instance> {
-    _phantom: PhantomData<T>,
+fn mode_frequency(mode: Ckmode, pclk: Hertz) -> Hertz {
+    let bits = mode.to_bits();
+    let source = if bits & 8 == 0 {
+        pclk
+    } else {
+        unsafe { crate::rcc::get_freqs() }
+            .hsi
+            .to_hertz()
+            .expect("HSI clock is disabled")
+    };
+    source / (1u32 << (bits & 7))
 }
 
-impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandler<T> {
-    unsafe fn on_interrupt() {
-        if T::regs().isr().read().eoc() {
-            T::regs().ier().modify(|w| w.set_eocie(false));
-        } else {
-            return;
-        }
+impl AdcRegs for Adc {
+    #[cfg(dma)]
+    const MAX_SEQUENCE_LEN: usize = 12;
 
-        T::state().waker.wake();
-    }
-}
+    fn init(self, kernel_clock: Hertz, config: &Config) {
+        let mode = match config.clock {
+            Clock::Auto => (0..=6)
+                .map(Ckmode::from_bits)
+                .find(|&mode| mode_frequency(mode, kernel_clock).0 <= AUTO_ADC_CLOCK)
+                .unwrap(),
+            Clock::Manual(mode) => mode,
+        };
+        assert!(
+            mode_frequency(mode, kernel_clock).0 <= MAX_ADC_CLOCK,
+            "ADC clock is too fast"
+        );
 
-// pub struct Vbat;
-
-// impl AdcChannel<ADC1> for Vbat {}
-
-// impl super::SealedAdcChannel<ADC1> for Vbat {
-//     fn channel(&self) -> u8 {
-//         18
-//     }
-// }
-
-pub struct Vref;
-impl AdcChannel<ADC1> for Vref {}
-impl super::SealedAdcChannel<ADC1> for Vref {
-    fn channel(&self) -> u8 {
-        // TODO: move to py32-metapac
-        cfg_if::cfg_if! {
-            if #[cfg(adc_v1b)] {
-                9
-            } else {
-                12
-            }
-        }
-    }
-}
-
-pub struct Temperature;
-impl AdcChannel<ADC1> for Temperature {}
-impl super::SealedAdcChannel<ADC1> for Temperature {
-    fn channel(&self) -> u8 {
-        // TODO: move to py32-metapac
-        cfg_if::cfg_if! {
-            if #[cfg(adc_v1b)] {
-                8
-            } else {
-                11
-            }
-        }
-    }
-}
-
-impl<'d, T: Instance> Adc<'d, T> {
-    pub fn new(
-        adc: Peri<'d, T>,
-        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
-    ) -> Self {
-        rcc::enable_and_reset::<T>();
-
-        // Delay 1μs when using HSI14 as the ADC clock.
-        //
-        // Table 57. ADC characteristics
-        // tstab = 14 * 1/fadc
-        blocking_delay_us(1);
-
-        Self::calibrate();
-
-        // A.7.2 ADC enable sequence code example
-        // if T::regs().isr().read().adrdy() {
-        //     T::regs().isr().modify(|reg| reg.set_adrdy(true));
-        // }
-        // T::regs().cr().modify(|reg| reg.set_aden(true));
-
-        // Delay for ADC stabilization time, parameter tSTAB, ADC_STAB_DELAY_US
-        // Compute number of CPU cycles to wait for
-        blocking_delay_us(1);
-
-        // py32 adc has no adrdy
-        // while !T::regs().isr().read().adrdy()
-
-        T::Interrupt::unpend();
-        unsafe {
-            T::Interrupt::enable();
-        }
-
-        Self {
-            adc,
-            sample_time: SampleTime::from_bits(0),
-        }
-    }
-
-    pub fn calibrate() {
-        // Precautions
-        // When the working conditions of the ADC change (VCC changes are the main factor affecting ADC offset shifts, followed by temperature changes), it is recommended to recalibrate the ADC.
-        // A software calibration process must be added before using the ADC module for the first time.
-
-        // Operation Procedure
-        // Ensure ADEN = 0 and CKMODE selects the system clock.
-        // Set ADCAL = 1.
-        // Wait until ADCAL = 0.
-        // After calibration is complete, start the ADC conversion.
-
-        T::regs().cfgr2().modify(|reg| reg.set_ckmode(Ckmode::PCLK));
+        // Software calibration uses PCLK with no division and must run with ADEN clear.
+        self.cfgr2().modify(|w| w.set_ckmode(Ckmode::PCLK));
         #[cfg(dma)]
-        T::regs().cfgr1().modify(|reg| reg.set_dmaen(false));
-        T::regs().cr().modify(|reg| reg.set_adcal(true));
+        self.cfgr1().modify(|w| w.set_dmaen(false));
+        self.cr().modify(|w| w.set_adcal(true));
+        while self.cr().read().adcal() {}
+        // Keep ADEN clear for four ADC clocks after calibration.
+        blocking_delay_us(4_000_000u32.div_ceil(kernel_clock.0));
 
-        while T::regs().cr().read().adcal() {}
-
-        // Calibration prerequisite: ADC must be disabled.
-        if T::regs().cr().read().aden() {
-            panic!("ADC is already enabled");
+        self.cfgr2().modify(|w| w.set_ckmode(mode));
+        if let Some(resolution) = config.resolution {
+            self.set_resolution(resolution);
         }
-
-        // Disable ADC DMA transfer request during calibration
-        // Note: Specificity of this PY32 serie: Calibration factor is
-        //       available in data register and also transfered by DMA.
-        //       To not insert ADC calibration factor among ADC conversion data
-        //       in array variable, DMA transfer must be disabled during
-        //       calibration.
-        #[cfg(dma)]
-        let backup_dma_settings = T::regs().cfgr1().read();
-        #[cfg(dma)]
-        T::regs().cfgr1().modify(|reg| reg.set_dmaen(false));
-
-        // Start ADC calibration
-        T::regs().cr().modify(|reg| reg.set_adcal(true));
-
-        // Wait for calibration completion
-        while T::regs().cr().read().adcal() {}
-
-        // Restore ADC DMA transfer request after calibration
-        #[cfg(dma)]
-        T::regs().cfgr1().modify(|reg| {
-            reg.set_dmaen(backup_dma_settings.dmaen());
-            reg.set_dmacfg(backup_dma_settings.dmacfg());
-        });
     }
 
-    // pub fn enable_vbat(&self) -> Vbat {
-    //     // SMP must be ≥ 56 ADC clock cycles when using HSI14.
-    //     //
-    //     // 6.3.20 Vbat monitoring characteristics
-    //     // ts_vbat ≥ 4μs
-    //     T::regs().ccr().modify(|reg| reg.set_vbaten(true));
-    //     Vbat
-    // }
-
-    pub fn enable_vref(&self) -> Vref {
-        // Table 28. Embedded internal reference voltage
-        // tstart = 10μs
-        T::regs().ccr().modify(|reg| reg.set_vrefen(true));
-        blocking_delay_us(10);
-        Vref
+    fn clock(self, kernel_clock: Hertz) -> Hertz {
+        mode_frequency(self.cfgr2().read().ckmode(), kernel_clock)
     }
 
-    pub fn enable_temperature(&self) -> Temperature {
-        // SMP must be ≥ 56 ADC clock cycles when using HSI14.
-        //
-        // 6.3.19 Temperature sensor characteristics
-        // tstart ≤ 10μs (parameter tSTART)
-        // ts_temp ≥ 4μs
-        T::regs().ccr().modify(|reg| reg.set_tsen(true));
-        blocking_delay_us(10);
-        Temperature
-    }
-
-    pub fn set_sample_time(&mut self, sample_time: SampleTime) {
-        self.sample_time = sample_time;
-    }
-
-    pub fn set_resolution(&mut self, resolution: Resolution) {
-        T::regs()
-            .cfgr1()
-            .modify(|reg| reg.set_res(resolution.into()));
-    }
-
-    pub fn set_ckmode(&mut self, ckmode: Ckmode) {
-        // set ADC clock mode
-        T::regs().cfgr2().modify(|reg| reg.set_ckmode(ckmode));
-    }
-
-    pub async fn read(&mut self, channel: &mut impl AdcChannel<T>) -> u16 {
-        let ch_num = channel.channel();
-        channel.setup();
-
+    fn power_down(self) {
         #[cfg(adc_v1b)]
-        T::regs().cr().modify(|reg| reg.set_addis(true));
-
-        // A.7.5 Single conversion sequence code example - Software trigger
-        T::regs()
-            .chselr()
-            .write(|reg| reg.set_chselx(ch_num as usize, true));
-
-        self.convert().await
+        self.disable();
+        // On v1 ADEN is cleared by hardware when a conversion completes or is stopped.
     }
 
-    async fn convert(&mut self) -> u16 {
-        T::regs().isr().modify(|reg| {
-            reg.set_eoc(true);
-            reg.set_eosmp(true);
+    fn enable(self) {
+        // ADEN is asserted immediately before setting ADSTART.
+    }
+
+    fn set_resolution(self, res: Resolution) {
+        #[cfg(adc_v1b)]
+        self.disable();
+        self.cfgr1().modify(|w| w.set_res(res.into()));
+    }
+
+    fn resolution(self) -> Resolution {
+        self.cfgr1().read().res().into()
+    }
+
+    fn configure_sequence(
+        self,
+        mut sequence: impl ExactSizeIterator<Item = (u8, Self::SampleTime)>,
+    ) {
+        let (first, sample_time) = sequence.next().expect("ADC sequence cannot be empty");
+        let mut mask = 1u32 << first;
+        let mut previous = first;
+        let mut ascending = true;
+        let mut descending = true;
+
+        for (channel, time) in sequence {
+            assert!(
+                time == sample_time,
+                "this ADC uses one sample time for the whole sequence"
+            );
+            ascending &= previous < channel;
+            descending &= previous > channel;
+            previous = channel;
+            mask |= 1u32 << channel;
+        }
+
+        assert!(
+            ascending || descending,
+            "ADC channels must be strictly ascending or descending"
+        );
+        #[cfg(adc_v1b)]
+        self.disable();
+        self.chselr().write(|w| w.0 = mask);
+        self.smpr().modify(|w| w.set_smp(sample_time));
+        self.cfgr1().modify(|w| {
+            w.set_scandir(if ascending {
+                Scandir::UPWARD
+            } else {
+                Scandir::BACKWARD
+            });
+        });
+    }
+
+    fn configure_dma(self, _mode: ConversionMode) {
+        self.cfgr1().modify(|w| {
+            w.set_discen(false);
+            w.set_cont(false);
+            w.set_exten(Exten::DISABLED);
+            #[cfg(dma)]
+            {
+                use crate::pac::adc::vals::{Dmacfg, Ovrmod};
+
+                w.set_dmaen(!matches!(_mode, ConversionMode::NoDma));
+                let repeated = matches!(_mode, ConversionMode::Repeated(_));
+                w.set_dmacfg(if repeated {
+                    Dmacfg::CIRCULAR
+                } else {
+                    Dmacfg::ONESHOT
+                });
+                // Keep the most recent ADC result in overwrite mode.
+                w.set_ovrmod(if repeated {
+                    Ovrmod::OVERWRITTEN
+                } else {
+                    Ovrmod::PRESERVED
+                });
+                w.set_cont(matches!(_mode, ConversionMode::Repeated(None)));
+                if let ConversionMode::Repeated(Some((trigger, edge))) = _mode {
+                    w.set_extsel(trigger);
+                    w.set_exten(Exten::from_bits(edge as u8));
+                }
+            }
+        });
+    }
+
+    fn start(self, eoc_interrupt: bool) {
+        self.isr().write(|w| {
+            w.set_eoc(true);
+            w.set_eoseq(true);
+            w.set_eosmp(true);
+            w.set_ovr(true);
         });
 
-        T::regs()
-            .smpr()
-            .modify(|reg| reg.set_smp(self.sample_time.into()));
-        T::regs().ier().modify(|w| w.set_eocie(true));
+        // ADC_IER is writable only while ADSTART is clear.
+        self.set_eoc_interrupt(eoc_interrupt);
 
-        // AN1011_PY32F030_PY32F003_PY32F002A系列_ADC应用注意事项.pdf
-        // When the ADC is in single-shot mode, after the conversion is completed, the ADC module needs to be re-enabled (ADC_EN = 1) to start the next conversion
-        // (the time interval from ADC_EN set to 1 to ADSTART set to 1 should be greater than 8 ADC clocks).
-        T::regs().cr().modify(|reg| reg.set_aden(true));
-        blocking_delay_us(1);
-        T::regs().cr().modify(|reg| reg.set_adstart(true));
+        if !self.cr().read().aden() {
+            self.cr().modify(|w| w.set_aden(true));
+            // AN1011 requires more than eight ADC clocks from ADEN to ADSTART.
+            let pclk = unsafe { crate::rcc::get_freqs() }.pclk1.to_hertz().unwrap();
+            let adc_clock = self.clock(pclk);
+            blocking_delay_us(9_000_000u32.div_ceil(adc_clock.0));
+        }
+        self.cr().modify(|w| w.set_adstart(true));
+    }
 
-        poll_fn(|cx| {
-            T::state().waker.register(cx.waker());
+    fn stop(self) {
+        if self.cr().read().adstart() {
+            self.cr().modify(|w| w.set_adstp(true));
+            while self.cr().read().adstp() || self.cr().read().adstart() {}
+        }
+    }
 
-            if T::regs().isr().read().eoc() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+    fn done(self) -> bool {
+        self.isr().read().eoseq()
+    }
+
+    #[cfg(dma)]
+    fn overrun(self) -> bool {
+        self.isr().read().ovr()
+    }
+
+    fn data(self) -> *mut u16 {
+        self.dr().as_ptr() as *mut u16
+    }
+
+    fn set_eoc_interrupt(self, enable: bool) {
+        critical_section::with(|_| self.ier().modify(|w| w.set_eoseqie(enable)));
+    }
+
+    fn on_interrupt(self, state: &State) {
+        let isr = self.isr().read();
+        let ier = self.ier().read();
+
+        if ier.eoseqie() && isr.eoseq() {
+            self.set_eoc_interrupt(false);
+            state.waker.wake();
+        }
+        if ier.awdie() && isr.awd() {
+            if state.awd_monitoring.load(Ordering::Acquire) {
+                // The continuous conversion must stop before AWDIE can be cleared.
+                self.stop();
             }
-        })
-        .await;
+            self.set_awd_interrupt(0, false);
+            self.isr().write(|w| w.set_awd(true));
+            state.awd_triggered.store(true, Ordering::Release);
+            state.awd_waker.wake();
+        }
+    }
 
-        T::regs().dr().read().data()
+    fn enable_internal(self, channel: InternalChannel, enable: bool) {
+        self.ccr().modify(|w| match channel {
+            InternalChannel::VrefInt => w.set_vrefen(enable),
+            InternalChannel::Temperature => w.set_tsen(enable),
+        });
+        if enable {
+            blocking_delay_us(10);
+        }
+    }
+
+    fn configure_awd(self, _index: usize, channels: WatchdogChannels, low: u32, high: u32) {
+        let (channel, selection) = super::watchdog::selection(channels);
+        #[cfg(adc_v1b)]
+        assert!(
+            !selection || channel != 0,
+            "channel 0 cannot be watched individually"
+        );
+        let (low, high) = super::watchdog::thresholds(self.resolution(), low, high);
+        self.tr().write(|w| {
+            w.set_lt(low);
+            w.set_ht(high);
+        });
+        self.clear_awd_flag(0);
+        self.cfgr1().modify(|w| {
+            w.set_awdch(channel);
+            w.set_awdsgl(match selection {
+                true => Awdsgl::SINGLECHANNEL,
+                false => Awdsgl::ALLCHANNELS,
+            });
+            w.set_awden(true);
+        });
+    }
+
+    fn disable_awd(self, _index: usize) {
+        self.cfgr1().modify(|w| w.set_awden(false));
+    }
+
+    fn set_awd_interrupt(self, _index: usize, enable: bool) {
+        critical_section::with(|_| self.ier().modify(|w| w.set_awdie(enable)));
+    }
+
+    fn clear_awd_flag(self, _index: usize) -> bool {
+        let triggered = self.isr().read().awd();
+        if triggered {
+            self.isr().write(|w| w.set_awd(true));
+        }
+        triggered
+    }
+
+    fn set_continuous(self, enable: bool) {
+        self.cfgr1().modify(|w| w.set_cont(enable));
     }
 }
 
-impl<'d, T: Instance> Drop for Adc<'d, T> {
-    fn drop(&mut self) {
-        // A.7.3 ADC disable code example
-        T::regs().cr().modify(|reg| reg.set_adstp(true));
-        while T::regs().cr().read().adstp() {}
+#[cfg(adc_v1b)]
+trait Disable {
+    fn disable(self);
+}
 
-        // py32 ADC cant be disable by software
-        // T::regs().cr().modify(|reg| reg.set_());
-        // while T::regs().cr().read().aden() {}
-
-        rcc::disable::<T>();
+#[cfg(adc_v1b)]
+impl Disable for Adc {
+    fn disable(self) {
+        if self.cr().read().aden() {
+            self.cr().modify(|w| w.set_addis(true));
+            while self.cr().read().aden() {}
+        }
     }
 }

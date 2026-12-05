@@ -361,6 +361,14 @@ impl<'d> Channel<'d> {
         }
     }
 
+    #[cfg(adc)]
+    fn reload_count(&self, count: usize) {
+        let info = self.info();
+        match info.dma {
+            DmaInfo::Dma(regs) => regs.st(info.num).ndtr().write_value(count as u32),
+        }
+    }
+
     fn disable_circular_mode(&self) {
         let info = self.info();
         match self.info().dma {

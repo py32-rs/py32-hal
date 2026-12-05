@@ -75,7 +75,11 @@ fn main() {
     let mut singletons: Vec<String> = Vec::new();
     for p in METADATA.peripherals {
         if let Some(r) = &p.registers {
-            if r.kind == "adccommon" || r.kind == "sai" || r.kind == "ucpd" {
+            if r.kind == "adccommon"
+                || r.kind == "sai"
+                || r.kind == "ucpd"
+                || matches!(p.name, "TIM2" | "TIM3" | "TIM15")
+            {
                 // TODO: should we emit this for all peripherals? if so, we will need a list of all
                 // possible peripherals across all chips, so that we can declare the configs
                 // (replacing the hard-coded list of `peri_*` cfgs below)
@@ -129,6 +133,9 @@ fn main() {
         "peri_adc3_common",
         "peri_adc12_common",
         "peri_adc34_common",
+        "peri_tim2",
+        "peri_tim3",
+        "peri_tim15",
         "peri_sai1",
         "peri_sai2",
         "peri_sai3",

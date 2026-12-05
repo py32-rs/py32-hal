@@ -167,6 +167,14 @@ impl<'a, W: Word> ReadableRingBuffer<'a, W> {
         self.channel.pause_and_wait();
     }
 
+    /// Restore the original DMA cursor after the peripheral restarts its frame.
+    #[cfg(adc)]
+    pub(crate) fn reset_transfer(&mut self) {
+        self.channel.pause_and_wait();
+        self.channel.reload_count(self.ringbuf.cap());
+        self.clear();
+    }
+
     /// Return whether DMA is still running.
     ///
     /// If this returns `false`, it can be because either the transfer finished, or

@@ -1,403 +1,294 @@
-// The following code is modified from embassy-stm32
-// https://github.com/embassy-rs/embassy/tree/main/embassy-stm32
-// Special thanks to the Embassy Project and its contributors for their work!
-
-use core::future::poll_fn;
-use core::marker::PhantomData;
-use core::task::Poll;
-
-use crate::Peri;
+use core::sync::atomic::Ordering;
 
 use super::blocking_delay_us;
-use crate::adc::{Adc, AdcChannel, Instance, Resolution, SampleTime};
-use crate::interrupt::typelevel::Interrupt;
-use crate::mode::{Async, Blocking, Mode};
+use super::{
+    AdcRegs, Clock, Config, ConversionMode, InternalChannel, Resolution, State, WatchdogChannels,
+};
 use crate::pac::RCC;
-use crate::pac::adc::regs::{Sqr1, Sqr2, Sqr3};
-use crate::pac::adc::vals::Extsel;
-use crate::peripherals::ADC1;
+use crate::pac::adc::Adc;
+use crate::pac::adc::regs::{Sqr1, Sqr2, Sqr3, Sr};
+use crate::pac::adc::vals::{Awdsgl, Extsel};
+use crate::pac::rcc::vals::Adcdiv;
 use crate::time::Hertz;
-use crate::{interrupt, rcc};
 
-mod ringbuffered_v2;
-pub use ringbuffered_v2::RingBufferedAdc;
+const MAX_ADC_CLOCK: u32 = 16_000_000;
 
-fn configure_sequence<T: Instance>(sequence: impl ExactSizeIterator<Item = (u8, SampleTime)>) {
-    let len = sequence.len();
-    assert!(
-        (1..=16).contains(&len),
-        "ADC sequence length must be between 1 and 16"
-    );
-
-    let r = T::regs();
-    let was_on = r.cr2().read().adon();
-    if was_on {
-        r.cr2().modify(|reg| reg.set_adon(false));
-        while r.cr2().read().adon() {}
-    }
-
-    let mut sqr1 = Sqr1::default();
-    let mut sqr2 = Sqr2::default();
-    let mut sqr3 = Sqr3::default();
-    let mut smpr1 = r.smpr1().read();
-    let mut smpr2 = r.smpr2().read();
-    let mut smpr3 = r.smpr3().read();
-
-    sqr1.set_l((len - 1).try_into().unwrap());
-
-    for (i, (channel, sample_time)) in sequence.enumerate() {
-        match i {
-            0..=5 => sqr3.set_sq(i, channel),
-            6..=11 => sqr2.set_sq(i - 6, channel),
-            12..=15 => sqr1.set_sq(i - 12, channel),
-            _ => unreachable!(),
-        }
-
-        match channel {
-            0..=9 => smpr3.set_smp(channel as usize, sample_time),
-            10..=19 => smpr2.set_smp(channel as usize - 10, sample_time),
-            20..=23 => smpr1.set_smp(channel as usize - 20, sample_time),
-            _ => panic!("Invalid ADC channel"),
-        }
-    }
-
-    r.sqr1().write_value(sqr1);
-    r.sqr2().write_value(sqr2);
-    r.sqr3().write_value(sqr3);
-    r.smpr1().write_value(smpr1);
-    r.smpr2().write_value(smpr2);
-    r.smpr3().write_value(smpr3);
-
-    if was_on {
-        r.cr2().modify(|reg| reg.set_adon(true));
-        blocking_delay_us(3);
-    }
-}
-
-/// Default VREF voltage used for sample conversion to millivolts.
-pub const VREF_DEFAULT_MV: u32 = 3300;
-/// VREF voltage used for factory calibration of VREFINTCAL register.
-pub const VREF_CALIB_MV: u32 = 3300;
-
-/// Interrupt handler.
-pub struct InterruptHandler<T: Instance> {
-    _phantom: PhantomData<T>,
-}
-
-impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandler<T> {
-    unsafe fn on_interrupt() {
-        if T::regs().sr().read().eoc() {
-            T::regs().cr1().modify(|reg| reg.set_eocie(false));
-        } else {
-            return;
-        }
-
-        T::state().waker.wake();
-    }
-}
-
-pub struct VrefInt;
-impl AdcChannel<ADC1> for VrefInt {}
-impl super::SealedAdcChannel<ADC1> for VrefInt {
-    fn channel(&self) -> u8 {
-        17
-    }
-}
-
-impl VrefInt {
-    /// Time needed for internal voltage reference to stabilize
-    pub fn start_time_us() -> u32 {
-        10
-    }
-}
-
-pub struct Temperature;
-impl AdcChannel<ADC1> for Temperature {}
-impl super::SealedAdcChannel<ADC1> for Temperature {
-    fn channel(&self) -> u8 {
-        16
-    }
-}
-
-impl Temperature {
-    /// Time needed for temperature sensor readings to stabilize
-    pub fn start_time_us() -> u32 {
-        10
-    }
-}
-
-// pub struct Vbat;
-// impl AdcChannel<ADC1> for Vbat {}
-// impl super::SealedAdcChannel<ADC1> for Vbat {
-//     fn channel(&self) -> u8 {
-//         18
-//     }
-// }
-
+/// ADC clock divider from PCLK.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Prescaler {
-    Div2,
-    Div4,
-    Div6,
-    Div8,
+    /// Divide by 2.
+    Div2 = 0,
+    /// Divide by 4.
+    Div4 = 1,
+    /// Divide by 6.
+    Div6 = 2,
+    /// Divide by 8.
+    Div8 = 3,
 }
 
 impl Prescaler {
-    fn from_pclk(freq: Hertz) -> Self {
-        const MAX_FREQUENCY: Hertz = Hertz(16_000_000);
-        let raw_div = freq.0 / MAX_FREQUENCY.0;
-        match raw_div {
-            0..=1 => Self::Div2,
-            2..=3 => Self::Div4,
-            4..=5 => Self::Div6,
-            6..=7 => Self::Div8,
-            _ => panic!(
-                "Selected PCLK frequency is too high for ADC with largest possible prescaler."
-            ),
-        }
+    fn auto(clock: Hertz) -> Self {
+        [Self::Div2, Self::Div4, Self::Div6, Self::Div8]
+            .into_iter()
+            .find(|divider| clock.0 <= MAX_ADC_CLOCK * divider.divisor())
+            .expect("PCLK is too fast for the ADC")
     }
 
-    fn adcdiv(&self) -> crate::pac::rcc::vals::Adcdiv {
-        match self {
-            Prescaler::Div2 => crate::pac::rcc::vals::Adcdiv::DIV2,
-            Prescaler::Div4 => crate::pac::rcc::vals::Adcdiv::DIV4,
-            Prescaler::Div6 => crate::pac::rcc::vals::Adcdiv::DIV6,
-            Prescaler::Div8 => crate::pac::rcc::vals::Adcdiv::DIV8,
-        }
+    fn divisor(self) -> u32 {
+        2 * (self as u32 + 1)
     }
 }
 
-impl<'d, T> Adc<'d, T, Blocking>
-where
-    T: Instance,
-{
-    pub fn new(adc: Peri<'d, T>) -> Self {
-        let presc = Prescaler::from_pclk(T::frequency());
-        Self::new_with_prediv(adc, presc)
-    }
+impl AdcRegs for Adc {
+    const MAX_SEQUENCE_LEN: usize = 16;
 
-    /// adc_div: The PCLK division factor
-    pub fn new_with_prediv(adc: Peri<'d, T>, adc_div: Prescaler) -> Self {
-        Self::new_inner(adc, adc_div)
-    }
+    fn init(self, kernel_clock: Hertz, config: &Config) {
+        let divider = match config.clock {
+            Clock::Auto => Prescaler::auto(kernel_clock),
+            Clock::Async(divider) => divider,
+        };
+        assert!(
+            kernel_clock.0 <= MAX_ADC_CLOCK * divider.divisor(),
+            "ADC clock is too fast"
+        );
 
-    /// Perform a single conversion.
-    fn convert(&mut self) -> u16 {
-        // clear end of conversion flag
-        T::regs().sr().modify(|reg| {
-            reg.set_eoc(false);
+        critical_section::with(|_| {
+            RCC.cr()
+                .modify(|w| w.set_adc_div(Adcdiv::from_bits(divider as u8)))
         });
 
-        // Start conversion
-        T::regs().cr2().modify(|reg| {
-            reg.set_swstart(true);
-            reg.set_exttrig(true);
-        });
+        // Calibration requires at least two ADC clocks with ADON clear.
+        let clock = self.clock(kernel_clock);
+        blocking_delay_us(2_000_000u32.div_ceil(clock.0));
+        self.cr2().modify(|w| w.set_cal(true));
+        while self.cr2().read().cal() {}
 
-        while T::regs().sr().read().strt() == false {
-            // spin //wait for actual start
+        self.cr2().modify(|w| w.set_extsel(Extsel::SWSTART));
+        if let Some(resolution) = config.resolution {
+            self.set_resolution(resolution);
         }
-        while T::regs().sr().read().eoc() == false {
-            // spin //wait for finish
+        self.enable();
+    }
+
+    fn clock(self, kernel_clock: Hertz) -> Hertz {
+        let divider = (u32::from(RCC.cr().read().adc_div().to_bits()) + 1) * 2;
+        kernel_clock / divider
+    }
+
+    fn power_down(self) {
+        self.cr2().modify(|w| w.set_adon(false));
+        while self.cr2().read().adon() {}
+    }
+
+    fn enable(self) {
+        if !self.cr2().read().adon() {
+            self.cr2().modify(|w| w.set_adon(true));
+            blocking_delay_us(20);
         }
-
-        T::regs().dr().read().0 as u16
     }
 
-    pub fn blocking_read(&mut self, channel: &mut impl AdcChannel<T>) -> u16 {
-        channel.setup();
-
-        // Configure ADC
-        let channel = channel.channel();
-        // Configure channel
-        configure_sequence::<T>(core::iter::once((channel, self.sample_time)));
-
-        self.convert()
-    }
-}
-
-impl<'d, T> Adc<'d, T, Async>
-where
-    T: Instance,
-{
-    pub fn new_async(
-        adc: Peri<'d, T>,
-        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
-    ) -> Self {
-        let presc = Prescaler::from_pclk(T::frequency());
-        Self::new_with_prediv_async(adc, presc, _irq)
+    fn set_resolution(self, res: Resolution) {
+        self.power_down();
+        critical_section::with(|_| self.cr1().modify(|w| w.set_res(res.into())));
     }
 
-    /// adc_div: The PCLK division factor
-    pub fn new_with_prediv_async(
-        adc: Peri<'d, T>,
-        adc_div: Prescaler,
-        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
-    ) -> Self {
-        let adc = Self::new_inner(adc, adc_div);
-
-        T::Interrupt::unpend();
-        unsafe {
-            T::Interrupt::enable();
-        }
-
-        adc
+    fn resolution(self) -> Resolution {
+        self.cr1().read().res().into()
     }
 
-    async fn convert_async(&mut self) -> u16 {
-        T::regs().sr().modify(|reg| {
-            reg.set_eoc(false);
-        });
+    fn configure_sequence(self, sequence: impl ExactSizeIterator<Item = (u8, Self::SampleTime)>) {
+        let len = sequence.len();
+        assert!(
+            (1..=Self::MAX_SEQUENCE_LEN).contains(&len),
+            "invalid ADC sequence length"
+        );
 
-        T::regs().cr1().modify(|reg| reg.set_eocie(true));
+        self.power_down();
 
-        T::regs().cr2().modify(|reg| {
-            reg.set_swstart(true);
-            reg.set_exttrig(true);
-        });
+        let mut sqr1 = Sqr1::default();
+        let mut sqr2 = Sqr2::default();
+        let mut sqr3 = Sqr3::default();
+        let mut smpr1 = self.smpr1().read();
+        let mut smpr2 = self.smpr2().read();
+        let mut smpr3 = self.smpr3().read();
 
-        poll_fn(|cx| {
-            T::state().waker.register(cx.waker());
+        sqr1.set_l((len - 1) as u8);
+        let mut sample_times = [None; 24];
+        for (i, (channel, sample_time)) in sequence.enumerate() {
+            let channel_index = usize::from(channel);
+            let previous = &mut sample_times[channel_index];
+            assert!(
+                previous.is_none_or(|time| time == sample_time),
+                "a channel has only one sample time"
+            );
+            *previous = Some(sample_time);
 
-            if T::regs().sr().read().eoc() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+            match i {
+                0..=5 => sqr3.set_sq(i, channel),
+                6..=11 => sqr2.set_sq(i - 6, channel),
+                _ => sqr1.set_sq(i - 12, channel),
             }
-        })
-        .await;
 
-        T::regs().dr().read().0 as u16
+            match channel_index {
+                0..=9 => smpr3.set_smp(channel_index, sample_time),
+                10..=19 => smpr2.set_smp(channel_index - 10, sample_time),
+                _ => smpr1.set_smp(channel_index - 20, sample_time),
+            }
+        }
+
+        self.sqr1().write_value(sqr1);
+        self.sqr2().write_value(sqr2);
+        self.sqr3().write_value(sqr3);
+
+        self.smpr1().write_value(smpr1);
+        self.smpr2().write_value(smpr2);
+        self.smpr3().write_value(smpr3);
+
+        critical_section::with(|_| {
+            self.cr1().modify(|w| {
+                w.set_scan(len > 1);
+                w.set_discen(false);
+            })
+        });
     }
 
-    pub async fn read(&mut self, channel: &mut impl AdcChannel<T>) -> u16 {
-        channel.setup();
-
-        let channel = channel.channel();
-        // Configure channel
-        configure_sequence::<T>(core::iter::once((channel, self.sample_time)));
-
-        self.convert_async().await
+    fn configure_dma(self, mode: ConversionMode) {
+        self.cr2().modify(|w| {
+            w.set_exttrig(false);
+            w.set_extsel(Extsel::SWSTART);
+            w.set_dma(!matches!(mode, ConversionMode::NoDma));
+            w.set_cont(matches!(mode, ConversionMode::Repeated(None)));
+            if let ConversionMode::Repeated(Some((trigger, _))) = mode {
+                w.set_extsel(Extsel::from_bits(trigger));
+            }
+        });
     }
-}
 
-impl<'d, T, M> Adc<'d, T, M>
-where
-    T: Instance,
-    M: Mode,
-{
-    fn new_inner(adc: Peri<'d, T>, adc_div: Prescaler) -> Self {
-        rcc::enable_and_reset::<T>();
-
-        RCC.cr().modify(|reg| {
-            reg.set_adc_div(adc_div.adcdiv());
-        });
-        T::regs().cr2().modify(|reg| {
-            reg.set_extsel(Extsel::SWSTART);
+    fn start(self, eoc_interrupt: bool) {
+        self.enable();
+        self.clear_flags(|w| {
+            w.set_eoc(false);
+            w.set_strt(false);
+            w.set_ovr(false);
         });
 
-        Self::calibrate();
-
-        T::regs().cr2().modify(|reg| {
-            reg.set_adon(true);
+        self.set_eoc_interrupt(eoc_interrupt);
+        self.cr2().modify(|w| {
+            w.set_exttrig(true);
+            w.set_swstart(w.extsel() == Extsel::SWSTART);
         });
+    }
 
-        blocking_delay_us(3);
+    fn stop(self) {
+        if !self.cr2().read().exttrig() {
+            return;
+        }
 
-        Self {
-            adc,
-            sample_time: SampleTime::from_bits(0),
-            _mode: PhantomData,
+        self.cr2().modify(|w| w.set_exttrig(false));
+        if self.cr2().read().adon() {
+            critical_section::with(|_| self.cr1().modify(|w| w.set_adstp(true)));
+            while self.cr1().read().adstp() {}
         }
     }
 
-    pub fn set_sample_time(&mut self, sample_time: SampleTime) {
-        self.sample_time = sample_time;
+    fn done(self) -> bool {
+        self.sr().read().eoc()
     }
 
-    pub fn set_resolution(&mut self, resolution: Resolution) {
-        T::regs().cr1().modify(|reg| reg.set_res(resolution.into()));
+    #[cfg(dma)]
+    fn overrun(self) -> bool {
+        self.sr().read().ovr()
     }
 
-    /// Enables internal voltage reference and returns [VrefInt], which can be used in
-    /// [Adc::read_internal()] to perform conversion.
-    pub fn enable_vrefint(&self) -> VrefInt {
-        T::regs().cr2().modify(|reg| {
-            reg.set_tsvrefe(true);
-        });
-
-        VrefInt {}
+    fn data(self) -> *mut u16 {
+        self.dr().as_ptr() as *mut u16
     }
 
-    /// Enables internal temperature sensor and returns [Temperature], which can be used in
-    /// [Adc::read_internal()] to perform conversion.
-    ///
-    /// On STM32F42 and STM32F43 this can not be used together with [Vbat]. If both are enabled,
-    /// temperature sensor will return vbat value.
-    pub fn enable_temperature(&self) -> Temperature {
-        T::regs().cr2().modify(|reg| {
-            reg.set_tsvrefe(true);
-        });
-
-        Temperature {}
+    fn set_eoc_interrupt(self, enable: bool) {
+        critical_section::with(|_| self.cr1().modify(|w| w.set_eocie(enable)));
     }
 
-    // /// Enables vbat input and returns [Vbat], which can be used in
-    // /// [Adc::read_internal()] to perform conversion.
-    // pub fn enable_vbat(&self) -> Vbat {
-    //     T::common_regs().ccr().modify(|reg| {
-    //         reg.set_vbate(true);
-    //     });
+    fn on_interrupt(self, state: &State) {
+        let sr = self.sr().read();
+        let cr1 = self.cr1().read();
 
-    //     Vbat {}
-    // }
-
-    /// Perform ADC automatic self-calibration
-    pub fn calibrate() {
-        T::regs().cr2().modify(|reg| {
-            reg.set_adon(false);
-        });
-
-        while T::regs().cr2().read().adon() {}
-
-        // Wait for ADC to be fully disabled
-        // Compute and wait for required ADC clock cycles
-
-        let adc_clock_mhz = 72_u32; // MAX
-        let cpu_clock_mhz = unsafe { rcc::get_freqs() }.sys.to_hertz().unwrap().0 / 1_000_000;
-        let precalibration_cycles = 2_u32;
-
-        let delay_us = (precalibration_cycles * adc_clock_mhz) / cpu_clock_mhz;
-        blocking_delay_us(delay_us);
-
-        // Check if ADC is enabled
-        if T::regs().cr2().read().adon() {
-            panic!();
+        if cr1.eocie() && sr.eoc() {
+            self.set_eoc_interrupt(false);
+            state.waker.wake();
         }
+        if cr1.awdie() && sr.awd() {
+            if state.awd_monitoring.load(Ordering::Acquire) {
+                self.stop();
+            }
+            self.set_awd_interrupt(0, false);
+            self.clear_flags(|w| w.set_awd(false));
+            state.awd_triggered.store(true, Ordering::Release);
+            state.awd_waker.wake();
+        }
+    }
 
-        // Reset calibration
-        T::regs().cr2().modify(|reg| {
-            reg.set_rstcal(true);
+    fn enable_internal(self, _channel: InternalChannel, enable: bool) {
+        // One switch enables both internal sources.
+        self.cr2().modify(|w| w.set_tsvrefe(enable));
+        if enable {
+            blocking_delay_us(10);
+        }
+    }
+
+    fn configure_awd(self, _index: usize, channels: WatchdogChannels, low: u32, high: u32) {
+        let (channel, selection) = super::watchdog::selection(channels);
+        let (low, high) = super::watchdog::thresholds(self.resolution(), low, high);
+        self.ltr().write(|w| w.set_lt(low));
+        self.htr().write(|w| w.set_ht(high));
+        self.clear_awd_flag(0);
+        critical_section::with(|_| {
+            self.cr1().modify(|w| {
+                w.set_awdch(channel);
+                w.set_awdsgl(match selection {
+                    true => Awdsgl::SINGLECHANNEL,
+                    false => Awdsgl::ALLCHANNELS,
+                });
+                w.set_awden(true);
+            })
         });
+    }
 
-        // Wait for calibration reset to complete
-        while T::regs().cr2().read().rstcal() {}
-
-        // Start calibration
-        T::regs().cr2().modify(|reg| {
-            reg.set_cal(true);
+    fn disable_awd(self, _index: usize) {
+        critical_section::with(|_| {
+            self.cr1().modify(|w| {
+                w.set_awden(false);
+            })
         });
+    }
 
-        // Wait for calibration to complete
-        while T::regs().cr2().read().cal() {}
+    fn set_awd_interrupt(self, _index: usize, enable: bool) {
+        critical_section::with(|_| self.cr1().modify(|w| w.set_awdie(enable)));
+    }
+
+    fn clear_awd_flag(self, _index: usize) -> bool {
+        let triggered = self.sr().read().awd();
+        if triggered {
+            self.clear_flags(|w| w.set_awd(false));
+        }
+        triggered
+    }
+
+    fn set_continuous(self, enable: bool) {
+        self.cr2().modify(|w| w.set_cont(enable));
     }
 }
 
-impl<'d, T: Instance, M: Mode> Drop for Adc<'d, T, M> {
-    fn drop(&mut self) {
-        T::regs().cr2().modify(|reg| {
-            reg.set_adon(false);
-        });
+trait Status {
+    fn clear_flags(self, clear: impl FnOnce(&mut Sr));
+}
 
-        rcc::disable::<T>();
+impl Status for Adc {
+    fn clear_flags(self, clear: impl FnOnce(&mut Sr)) {
+        // SR flags are cleared by writing zero to the selected bits.
+        self.sr().write(|w| {
+            w.0 = 0x3f;
+            clear(w);
+        });
     }
 }
