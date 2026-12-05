@@ -163,7 +163,7 @@ async fn sample_and_write(
     class: &mut MyUsbClass,
 ) -> Result<(), Disconnected> {
     loop {
-        let vrefint_sample = adc.read(&mut *vrefint, SampleTime::CYCLES134_5).await;
+        let vrefint_sample = adc.read(&mut *vrefint, SampleTime::CYCLES239_5).await;
         let sample = adc.read(&mut *pin, SampleTime::CYCLES134_5).await;
         let millivolts = convert_to_millivolts(sample, vrefint_sample);
 

@@ -12,6 +12,7 @@ use crate::pac::rcc::vals::Adcdiv;
 use crate::time::Hertz;
 
 const MAX_ADC_CLOCK: u32 = 16_000_000;
+const F07X_ADC_LIMITS: bool = cfg!(any(py32f071, py32f072));
 
 /// ADC clock divider from PCLK.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -38,6 +39,13 @@ impl Prescaler {
     fn divisor(self) -> u32 {
         2 * (self as u32 + 1)
     }
+
+    fn apply(self) {
+        critical_section::with(|_| {
+            RCC.cr()
+                .modify(|w| w.set_adc_div(Adcdiv::from_bits(self as u8)))
+        });
+    }
 }
 
 impl AdcRegs for Adc {
@@ -53,16 +61,24 @@ impl AdcRegs for Adc {
             "ADC clock is too fast"
         );
 
-        critical_section::with(|_| {
-            RCC.cr()
-                .modify(|w| w.set_adc_div(Adcdiv::from_bits(divider as u8)))
-        });
+        // AN1033: with SYSCLK at 8 MHz, calibration requires a divider other than /2.
+        let sys = unsafe { crate::rcc::get_freqs() }.sys.to_hertz().unwrap();
+        let calibration_divider =
+            if F07X_ADC_LIMITS && sys.0 == 8_000_000 && divider == Prescaler::Div2 {
+                Prescaler::Div4
+            } else {
+                divider
+            };
+        calibration_divider.apply();
 
         // Calibration requires at least two ADC clocks with ADON clear.
         let clock = self.clock(kernel_clock);
         blocking_delay_us(2_000_000u32.div_ceil(clock.0));
         self.cr2().modify(|w| w.set_cal(true));
         while self.cr2().read().cal() {}
+        if calibration_divider != divider {
+            divider.apply();
+        }
 
         self.cr2().modify(|w| w.set_extsel(Extsel::SWSTART));
         if let Some(resolution) = config.resolution {
@@ -129,11 +145,27 @@ impl AdcRegs for Adc {
                 6..=11 => sqr2.set_sq(i - 6, channel),
                 _ => sqr1.set_sq(i - 12, channel),
             }
-
-            match channel_index {
-                0..=9 => smpr3.set_smp(channel_index, sample_time),
-                10..=19 => smpr2.set_smp(channel_index - 10, sample_time),
-                _ => smpr1.set_smp(channel_index - 20, sample_time),
+        }
+        if F07X_ADC_LIMITS {
+            // AN1033: match the sampling time of the preceding channel for each sampled
+            // internal channel. Channel 16 also shares its sampling time with channel 0.
+            let requested = sample_times;
+            for (channel, sample_time) in requested.iter().enumerate().skip(16) {
+                if let Some(sample_time) = *sample_time {
+                    set_shared_sample_time(&mut sample_times[channel - 1], sample_time);
+                    if channel == 16 {
+                        set_shared_sample_time(&mut sample_times[0], sample_time);
+                    }
+                }
+            }
+        }
+        for (channel, sample_time) in sample_times.into_iter().enumerate() {
+            if let Some(sample_time) = sample_time {
+                match channel {
+                    0..=9 => smpr3.set_smp(channel, sample_time),
+                    10..=19 => smpr2.set_smp(channel - 10, sample_time),
+                    _ => smpr1.set_smp(channel - 20, sample_time),
+                }
             }
         }
 
@@ -154,6 +186,12 @@ impl AdcRegs for Adc {
     }
 
     fn configure_dma(self, mode: ConversionMode) {
+        if F07X_ADC_LIMITS && matches!(mode, ConversionMode::Repeated(Some((0..=5, _)))) {
+            assert!(
+                RCC.cr().read().adc_div() != Adcdiv::DIV8,
+                "ADC timer triggers require an ADC divider other than /8"
+            );
+        }
         self.cr2().modify(|w| {
             w.set_exttrig(false);
             w.set_extsel(Extsel::SWSTART);
@@ -228,11 +266,16 @@ impl AdcRegs for Adc {
         }
     }
 
-    fn enable_internal(self, _channel: InternalChannel, enable: bool) {
+    fn enable_internal(self, channel: InternalChannel, enable: bool) {
         // One switch enables both internal sources.
         self.cr2().modify(|w| w.set_tsvrefe(enable));
         if enable {
-            blocking_delay_us(10);
+            let delay_us = match channel {
+                InternalChannel::VrefInt if F07X_ADC_LIMITS => 15,
+                InternalChannel::Temperature if F07X_ADC_LIMITS => 120,
+                _ => 10,
+            };
+            blocking_delay_us(delay_us);
         }
     }
 
@@ -277,6 +320,14 @@ impl AdcRegs for Adc {
     fn set_continuous(self, enable: bool) {
         self.cr2().modify(|w| w.set_cont(enable));
     }
+}
+
+fn set_shared_sample_time(sample: &mut Option<super::SampleTime>, time: super::SampleTime) {
+    assert!(
+        sample.is_none_or(|previous| previous == time),
+        "these ADC channels must use the same sample time"
+    );
+    *sample = Some(time);
 }
 
 trait Status {
