@@ -4,10 +4,12 @@
 
 // This must go FIRST so that all the other modules see its macros.
 mod fmt;
+#[macro_use]
+extern crate core;
 include!(concat!(env!("OUT_DIR"), "/_macros.rs"));
 
-mod macros;
 mod atomic;
+mod macros;
 #[cfg(dma)]
 use embassy_hal_internal::interrupt::Priority;
 pub use py32_metapac as pac;
@@ -79,10 +81,10 @@ pub mod adc;
 pub mod crc;
 #[cfg(dac)]
 pub mod dac;
-#[cfg(dma)]
-pub mod dma;
 #[cfg(div)]
 pub mod div;
+#[cfg(dma)]
+pub mod dma;
 pub mod flash;
 pub mod gpio;
 pub mod i2c;
@@ -206,8 +208,8 @@ pub(crate) mod _generated {
 
 pub use crate::_generated::interrupt;
 
-pub use _generated::{peripherals, triggers, Peripherals};
-pub use embassy_hal_internal::{impl_peripheral, Peri, PeripheralType};
+pub use _generated::{Peripherals, peripherals, triggers};
+pub use embassy_hal_internal::{Peri, PeripheralType, impl_peripheral};
 
 // developer note: this macro can't be in `embassy-hal-internal` due to the use of `$crate`.
 #[macro_export]
