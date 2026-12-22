@@ -11,7 +11,7 @@ use embassy_usb::UsbDevice;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
 use heapless::String;
-use py32_hal::adc::{Adc, SampleTime};
+use py32_hal::adc::{Adc, Config as AdcConfig, SampleTime};
 use py32_hal::mode::Async;
 use py32_hal::peripherals::{ADC1, USB};
 use py32_hal::rcc::{HsiFs, Pll, PllMul, PllSource, Sysclk};
@@ -38,8 +38,7 @@ async fn main(_spawner: Spawner) {
     cfg.rcc.sys = Sysclk::PLL;
     let p = py32_hal::init(cfg);
 
-    let mut adc = Adc::new_async(p.ADC1, Irqs);
-    adc.set_sample_time(SampleTime::CYCLES134_5);
+    let mut adc = Adc::new(p.ADC1, Irqs, AdcConfig::default());
     let pin = p.PA7;
     let vrefint = adc.enable_vrefint();
 
@@ -98,7 +97,7 @@ async fn usb_task(mut usb: MyUsbDevice) -> ! {
 
 async fn adc_task(
     mut adc: Adc<'static, ADC1, Async>,
-    mut pin: impl py32_hal::adc::AdcChannel<ADC1>,
+    mut pin: impl py32_hal::adc::AdcChannel<'static, ADC1>,
     mut vrefint: adc::VrefInt,
     mut class: MyUsbClass,
 ) -> ! {
@@ -128,13 +127,13 @@ impl From<EndpointError> for Disconnected {
 
 async fn sample_and_write(
     adc: &mut Adc<'static, ADC1, Async>,
-    pin: &mut impl py32_hal::adc::AdcChannel<ADC1>,
+    pin: &mut impl py32_hal::adc::AdcChannel<'static, ADC1>,
     vrefint: &mut adc::VrefInt,
     class: &mut MyUsbClass,
 ) -> Result<(), Disconnected> {
     loop {
-        let vrefint_sample = adc.read(vrefint).await;
-        let sample = adc.read(pin).await;
+        let vrefint_sample = adc.read(&mut *vrefint, SampleTime::CYCLES239_5).await;
+        let sample = adc.read(&mut *pin, SampleTime::CYCLES134_5).await;
         let millivolts = convert_to_millivolts(sample, vrefint_sample);
 
         let mut line: String<64> = String::new();
