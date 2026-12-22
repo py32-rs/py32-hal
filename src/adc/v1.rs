@@ -237,6 +237,9 @@ impl AdcRegs for Adc {
             !selection || channel != 0,
             "channel 0 cannot be watched individually"
         );
+        // On F002B, AWDCH starts at physical channel 1, encoded as 0.
+        #[cfg(py32f002b)]
+        let channel = if selection { channel - 1 } else { channel };
         let (low, high) = super::watchdog::thresholds(self.resolution(), low, high);
         self.tr().write(|w| {
             w.set_lt(low);

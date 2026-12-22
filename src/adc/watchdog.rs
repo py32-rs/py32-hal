@@ -252,9 +252,9 @@ pub(super) fn thresholds(resolution: super::Resolution, low: u32, high: u32) -> 
         high <= resolution.max_count(),
         "watchdog threshold exceeds ADC resolution"
     );
-    // F030 silicon compares unshifted counts, as does the ranked ADC.
+    // F002B and F030 compare unshifted counts, as does the ranked ADC.
     // The other bitmap ADCs specify left-aligned thresholds.
-    let shift = if cfg!(any(adc_v2, py32f030)) {
+    let shift = if cfg!(any(adc_v2, py32f002b, py32f030)) {
         0
     } else {
         12 - resolution.bits()
