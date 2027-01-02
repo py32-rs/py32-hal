@@ -16,7 +16,7 @@ async fn main(_spawner: Spawner) {
     let p = py32_hal::init(Default::default());
 
     let config = Config::default();
-    let mut usart = Uart::new_blocking(p.USART1, p.PA7, p.PA6, config).unwrap();
+    let mut usart = Uart::new_blocking(p.USART1, p.PA6, p.PA7, config).unwrap();
 
     unwrap!(usart.blocking_write(b"Hello Embassy World!"));
     info!("wrote Hello, starting echo");

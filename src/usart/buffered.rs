@@ -1,127 +1,165 @@
-//! Buffered UART driver
-
 // The following code is modified from embassy-stm32
 // https://github.com/embassy-rs/embassy/tree/main/embassy-stm32
 // Special thanks to the Embassy Project and its contributors for their work!
 
 use core::future::poll_fn;
 use core::marker::PhantomData;
-use core::slice;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use core::task::Poll;
+use core::{mem, slice};
 
 use embassy_embedded_hal::SetConfig;
 use embassy_hal_internal::Peri;
-use embassy_hal_internal::atomic_ring_buffer::RingBuffer;
+use embassy_hal_internal::atomic_ring_buffer::{RingBuffer, Writer};
 use embassy_sync::waitqueue::AtomicWaker;
 
 use super::{
-    Config, ConfigError, CtsPin, Error, Info, Instance, Regs, RtsPin, RxPin, TxPin,
-    clear_interrupt_flags, configure, rdr, reconfigure, send_break, sr, tdr,
+    Config, ConfigError, CtsPin, Duplex, Error, HalfDuplexReadback, Info, Instance, Regs, RtsPin, RxPin, TxPin,
+    configure, half_duplex_set_rx_tx_before_write, rdr, reconfigure, send_break, set_baudrate, sr, tdr,
 };
-use crate::gpio::{AfType, Flex, OutputType, Pull, Speed};
+use crate::atomic::AtomicModify;
+use crate::gpio::{AfType, Flex, Pull};
 use crate::interrupt::{self, InterruptExt};
 use crate::time::Hertz;
 
 /// Interrupt handler.
 pub struct InterruptHandler<T: Instance> {
-    _phantom: PhantomData<T>,
+    _marker: PhantomData<T>,
 }
 
 impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandler<T> {
     unsafe fn on_interrupt() {
-        unsafe { on_interrupt(T::info().regs, T::buffered_state()) }
+        on_interrupt(T::info().regs, T::buffered_state())
     }
 }
 
 unsafe fn on_interrupt(r: Regs, state: &'static State) {
-    unsafe {
-        // RX
-        let sr_val = sr(r).read();
-        // On v1 & v2, reading DR clears the rxne, error and idle interrupt
-        // flags. Keep this close to the SR read to reduce the chance of a
-        // flag being set in-between.
-        let dr = if sr_val.rxne() || (sr_val.ore() || sr_val.idle()) {
-            Some(rdr(r).read_volatile())
-        } else {
-            None
-        };
-        clear_interrupt_flags(r, sr_val);
+    if state.tx_rx_refcount.load(Ordering::Relaxed) == 0 {
+        return;
+    }
 
-        if sr_val.pe() {
-            warn!("Parity error");
-        }
-        if sr_val.fe() {
-            warn!("Framing error");
-        }
-        if sr_val.ne() {
-            warn!("Noise error");
-        }
-        if sr_val.ore() {
-            warn!("Overrun error");
-        }
-        if sr_val.rxne() {
-            let mut rx_writer = state.rx_buf.writer();
-            let buf = rx_writer.push_slice();
-            if !buf.is_empty() {
-                if let Some(byte) = dr {
-                    buf[0] = byte;
-                    rx_writer.push_done(1);
-                }
-            } else {
-                // FIXME: Should we disable any further RX interrupts when the buffer becomes full.
+    // RX
+    let sr_val = sr(r).read();
+    // Reading DR clears the rxne, error and idle interrupt
+    // flags. Keep this close to the SR read to reduce the chance of a
+    // flag being set in-between.
+    if sr_val.rxne() {
+        let received = state.rx_buf.writer().push(|buf| match buf {
+            [] => 0,
+            [byte, ..] => {
+                *byte = rdr(r).read_volatile();
+                1
             }
+        });
+        if received == 0 {
+            r.cr1().modify(|w| w.set_rxneie(false));
+        }
+    } else if sr_val.ore() || sr_val.idle() {
+        rdr(r).read_volatile();
+    }
 
-            if !state.rx_buf.is_empty() {
+    if sr_val.pe() {
+        warn!("Parity error");
+    }
+    if sr_val.fe() {
+        warn!("Framing error");
+    }
+    if sr_val.ne() {
+        warn!("Noise error");
+    }
+    if sr_val.ore() {
+        warn!("Overrun error");
+    }
+
+    // RX
+    if sr_val.rxne() {
+        let eager = state.eager_reads.load(Ordering::Relaxed);
+        if eager > 0 {
+            if state.rx_buf.available() >= eager {
+                state.rx_waker.wake();
+            }
+        } else {
+            if state.rx_buf.is_half_full() {
                 state.rx_waker.wake();
             }
         }
+    }
 
-        if sr_val.idle() {
-            state.rx_waker.wake();
-        }
+    if sr_val.idle() {
+        state.rx_waker.wake();
+    }
 
-        // With `usart_v4` hardware FIFO is enabled and Transmission complete (TC)
-        // indicates that all bytes are pushed out from the FIFO.
-        // For other usart variants it shows that last byte from the buffer was just sent.
-        if sr_val.tc() {
-            // For others it is cleared above with `clear_interrupt_flags`.
-            sr(r).modify(|w| w.set_tc(false));
+    if sr_val.tc() && r.cr1().read().tcie() {
+        sr(r).modify(|w| w.set_tc(false));
 
+        // TCIE is armed when the TX code below sends the last byte in the buffer, but a writer can add more data
+        // before TC fires. Only report the transmission as done when nothing is left to send: otherwise the TX code
+        // below sends the rest and arms TCIE again.
+        if state.tx_buf.is_empty() {
             r.cr1().modify(|w| {
                 w.set_tcie(false);
+                // Reenable receiver for half-duplex if it was disabled
+                w.set_re(true);
             });
 
             state.tx_done.store(true, Ordering::Release);
             state.tx_waker.wake();
+        } else {
+            r.cr1().modify(|w| w.set_tcie(false));
         }
+    }
 
-        // TX
-        if sr(r).read().txe() {
-            let mut tx_reader = state.tx_buf.reader();
-            let buf = tx_reader.pop_slice();
-            if !buf.is_empty() {
-                r.cr1().modify(|w| {
-                    w.set_txeie(true);
-                });
+    // TX
+    if sr(r).read().txe() {
+        let mut tx_reader = state.tx_buf.reader();
+        if !state.tx_buf.is_empty() {
+            r.cr1().modify(|w| {
+                w.set_txeie(true);
+            });
 
+            half_duplex_set_rx_tx_before_write(&r, state.half_duplex_readback.load(Ordering::Relaxed));
+
+            while sr(r).read().txe()
+                && let Some(byte) = tx_reader.pop_one()
+            {
                 // Enable transmission complete interrupt when last byte is going to be sent out.
-                if buf.len() == 1 {
+                if state.tx_buf.is_empty() {
                     r.cr1().modify(|w| {
                         w.set_tcie(true);
                     });
                 }
 
-                tdr(r).write_volatile(buf[0].into());
-                tx_reader.pop_done(1);
-            } else {
-                // Disable interrupt until we have something to transmit again.
-                r.cr1().modify(|w| {
-                    w.set_txeie(false);
-                });
+                tdr(r).write_volatile(byte);
             }
         }
+
+        if state.tx_buf.is_empty() {
+            // Disable interrupt until we have something to transmit again.
+            r.cr1().modify(|w| {
+                w.set_txeie(false);
+            });
+        }
     }
+}
+
+/// Clear `tx_done` and commit `n` bytes to the TX buffer in one critical section. Otherwise a TC interrupt for earlier
+/// data can report done between the two steps, and `flush` returns before the new bytes go out.
+fn commit_tx(state: &State, tx_writer: &mut Writer<'_>, n: usize) {
+    critical_section::with(|_| {
+        state.tx_done.store(false, Ordering::Release);
+        tx_writer.push_done(n);
+    });
+}
+
+fn reenable_rx_interrupts(info: &Info) {
+    info.regs.cr1().set_bits(|w| w.set_rxneie(true));
+}
+
+fn configure_rx_interrupts(info: &Info) {
+    info.regs.cr1().modify(|w| {
+        w.set_rxneie(true);
+        w.set_idleie(true);
+    });
 }
 
 pub(super) struct State {
@@ -131,6 +169,8 @@ pub(super) struct State {
     tx_buf: RingBuffer,
     tx_done: AtomicBool,
     tx_rx_refcount: AtomicU8,
+    half_duplex_readback: AtomicBool,
+    eager_reads: AtomicUsize,
 }
 
 impl State {
@@ -142,6 +182,8 @@ impl State {
             tx_waker: AtomicWaker::new(),
             tx_done: AtomicBool::new(true),
             tx_rx_refcount: AtomicU8::new(0),
+            half_duplex_readback: AtomicBool::new(false),
+            eager_reads: AtomicUsize::new(0),
         }
     }
 }
@@ -162,6 +204,7 @@ pub struct BufferedUartTx<'d> {
     tx: Option<Flex<'d>>,
     cts: Option<Flex<'d>>,
     de: Option<Flex<'d>>,
+    is_borrowed: bool,
 }
 
 /// Rx-only buffered UART
@@ -173,6 +216,7 @@ pub struct BufferedUartRx<'d> {
     kernel_clock: Hertz,
     rx: Option<Flex<'d>>,
     rts: Option<Flex<'d>>,
+    is_borrowed: bool,
 }
 
 impl<'d> SetConfig for BufferedUart<'d> {
@@ -206,17 +250,17 @@ impl<'d> BufferedUart<'d> {
     /// Create a new bidirectional buffered UART driver
     pub fn new<T: Instance>(
         peri: Peri<'d, T>,
-        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
-        rx: Peri<'d, impl RxPin<T>>,
         tx: Peri<'d, impl TxPin<T>>,
+        rx: Peri<'d, impl RxPin<T>>,
+        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         tx_buffer: &'d mut [u8],
         rx_buffer: &'d mut [u8],
         config: Config,
     ) -> Result<Self, ConfigError> {
         Self::new_inner(
             peri,
-            new_pin!(rx, AfType::input(config.rx_pull)),
-            new_pin!(tx, AfType::output(OutputType::PushPull, Speed::Medium)),
+            new_pin!(rx, config.rx_af()),
+            new_pin!(tx, config.tx_af()),
             None,
             None,
             None,
@@ -229,21 +273,21 @@ impl<'d> BufferedUart<'d> {
     /// Create a new bidirectional buffered UART driver with request-to-send and clear-to-send pins
     pub fn new_with_rtscts<T: Instance>(
         peri: Peri<'d, T>,
-        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
-        rx: Peri<'d, impl RxPin<T>>,
         tx: Peri<'d, impl TxPin<T>>,
+        rx: Peri<'d, impl RxPin<T>>,
         rts: Peri<'d, impl RtsPin<T>>,
         cts: Peri<'d, impl CtsPin<T>>,
+        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         tx_buffer: &'d mut [u8],
         rx_buffer: &'d mut [u8],
         config: Config,
     ) -> Result<Self, ConfigError> {
         Self::new_inner(
             peri,
-            new_pin!(rx, AfType::input(Pull::None)),
-            new_pin!(tx, AfType::output(OutputType::PushPull, Speed::Medium)),
-            new_pin!(rts, AfType::output(OutputType::PushPull, Speed::Medium)),
-            new_pin!(cts, AfType::input(Pull::None)),
+            new_pin!(rx, config.rx_af()),
+            new_pin!(tx, config.tx_af()),
+            new_pin!(rts, config.rts_config.af_type()),
+            new_pin!(cts, AfType::input(config.cts_pull)),
             None,
             tx_buffer,
             rx_buffer,
@@ -254,18 +298,18 @@ impl<'d> BufferedUart<'d> {
     /// Create a new bidirectional buffered UART driver with only the RTS pin as the DE pin
     pub fn new_with_rts_as_de<T: Instance>(
         peri: Peri<'d, T>,
-        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
-        rx: Peri<'d, impl RxPin<T>>,
         tx: Peri<'d, impl TxPin<T>>,
+        rx: Peri<'d, impl RxPin<T>>,
         rts: Peri<'d, impl RtsPin<T>>,
+        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         tx_buffer: &'d mut [u8],
         rx_buffer: &'d mut [u8],
         config: Config,
     ) -> Result<Self, ConfigError> {
         Self::new_inner(
             peri,
-            new_pin!(rx, AfType::input(Pull::None)),
-            new_pin!(tx, AfType::output(OutputType::PushPull, Speed::Medium)),
+            new_pin!(rx, config.rx_af()),
+            new_pin!(tx, config.tx_af()),
             None,
             None,
             new_pin!(rts, AfType::input(Pull::None)), // RTS mapped used as DE
@@ -278,21 +322,53 @@ impl<'d> BufferedUart<'d> {
     /// Create a new bidirectional buffered UART driver with only the request-to-send pin
     pub fn new_with_rts<T: Instance>(
         peri: Peri<'d, T>,
-        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
-        rx: Peri<'d, impl RxPin<T>>,
         tx: Peri<'d, impl TxPin<T>>,
+        rx: Peri<'d, impl RxPin<T>>,
         rts: Peri<'d, impl RtsPin<T>>,
+        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         tx_buffer: &'d mut [u8],
         rx_buffer: &'d mut [u8],
         config: Config,
     ) -> Result<Self, ConfigError> {
         Self::new_inner(
             peri,
-            new_pin!(rx, AfType::input(Pull::None)),
-            new_pin!(tx, AfType::output(OutputType::PushPull, Speed::Medium)),
+            new_pin!(rx, config.rx_af()),
+            new_pin!(tx, config.tx_af()),
             new_pin!(rts, AfType::input(Pull::None)),
             None, // no CTS
             None, // no DE
+            tx_buffer,
+            rx_buffer,
+            config,
+        )
+    }
+
+    /// Create a single-wire half-duplex Uart transceiver on a single Tx pin.
+    ///
+    /// The TX pin is always released when no data is transmitted. Thus, it acts as a standard
+    /// I/O in idle or in reception. It means that the I/O must be configured so that TX is
+    /// configured as alternate function open-drain with an external pull-up
+    /// Apart from this, the communication protocol is similar to normal USART mode. Any conflict
+    /// on the line must be managed by software (for instance by using a centralized arbiter).
+    #[doc(alias("HDSEL"))]
+    pub fn new_half_duplex<T: Instance>(
+        peri: Peri<'d, T>,
+        tx: Peri<'d, impl TxPin<T>>,
+        _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
+        tx_buffer: &'d mut [u8],
+        rx_buffer: &'d mut [u8],
+        mut config: Config,
+        readback: HalfDuplexReadback,
+    ) -> Result<Self, ConfigError> {
+        config.duplex = Duplex::Half(readback);
+
+        Self::new_inner(
+            peri,
+            None,
+            new_pin!(tx, config.tx_af()),
+            None,
+            None,
+            None,
             tx_buffer,
             rx_buffer,
             config,
@@ -314,6 +390,14 @@ impl<'d> BufferedUart<'d> {
         let state = T::buffered_state();
         let kernel_clock = T::frequency();
 
+        state
+            .eager_reads
+            .store(config.eager_reads.unwrap_or(0), Ordering::Relaxed);
+        state.half_duplex_readback.store(
+            config.duplex == Duplex::Half(HalfDuplexReadback::Readback),
+            Ordering::Relaxed,
+        );
+
         let mut this = Self {
             rx: BufferedUartRx {
                 info,
@@ -321,6 +405,7 @@ impl<'d> BufferedUart<'d> {
                 kernel_clock,
                 rx,
                 rts,
+                is_borrowed: false,
             },
             tx: BufferedUartTx {
                 info,
@@ -329,6 +414,7 @@ impl<'d> BufferedUart<'d> {
                 tx,
                 cts,
                 de,
+                is_borrowed: false,
             },
         };
         this.enable_and_configure(tx_buffer, rx_buffer, &config)?;
@@ -344,23 +430,36 @@ impl<'d> BufferedUart<'d> {
         let info = self.rx.info;
         let state = self.rx.state;
         state.tx_rx_refcount.store(2, Ordering::Relaxed);
+        state
+            .eager_reads
+            .store(config.eager_reads.unwrap_or(0), Ordering::Relaxed);
 
         info.rcc.enable_and_reset();
 
+        assert!(!tx_buffer.is_empty());
         let len = tx_buffer.len();
         unsafe { state.tx_buf.init(tx_buffer.as_mut_ptr(), len) };
+        assert!(!rx_buffer.is_empty());
         let len = rx_buffer.len();
         unsafe { state.rx_buf.init(rx_buffer.as_mut_ptr(), len) };
 
         info.regs.cr3().write(|w| {
             w.set_rtse(self.rx.rts.is_some());
             w.set_ctse(self.tx.cts.is_some());
+            w.set_hdsel(config.duplex.is_half());
         });
-        configure(info, self.rx.kernel_clock, &config, true, true)?;
 
+        // TODO support synchronous USART
+        configure(info, self.rx.kernel_clock, config, false, true, true)?;
+
+        configure_rx_interrupts(info);
         info.regs.cr1().modify(|w| {
-            w.set_rxneie(true);
-            w.set_idleie(true);
+            if config.duplex.is_half() {
+                // The te and re bits will be set by write, read and flush methods.
+                // Receiver should be enabled by default for Half-Duplex.
+                w.set_te(false);
+                w.set_re(true);
+            }
         });
 
         info.interrupt.unpend();
@@ -374,14 +473,43 @@ impl<'d> BufferedUart<'d> {
         (self.tx, self.rx)
     }
 
+    /// Split the Uart into a transmitter and receiver,
+    /// which is particularly useful when having two tasks correlating to
+    /// transmitting and receiving.
+    pub fn split_ref(&mut self) -> (BufferedUartTx<'_>, BufferedUartRx<'_>) {
+        unsafe {
+            (
+                BufferedUartTx {
+                    info: self.tx.info,
+                    state: self.tx.state,
+                    kernel_clock: self.tx.kernel_clock,
+                    tx: self.tx.tx.as_mut().map(|p| p.clone_unchecked()),
+                    cts: self.tx.cts.as_mut().map(|p| p.clone_unchecked()),
+                    de: self.tx.de.as_mut().map(|p| p.clone_unchecked()),
+                    is_borrowed: true,
+                },
+                BufferedUartRx {
+                    info: self.rx.info,
+                    state: self.rx.state,
+                    kernel_clock: self.rx.kernel_clock,
+                    rx: self.rx.rx.as_mut().map(|p| p.clone_unchecked()),
+                    rts: self.rx.rts.as_mut().map(|p| p.clone_unchecked()),
+                    is_borrowed: true,
+                },
+            )
+        }
+    }
+
     /// Reconfigure the driver
     pub fn set_config(&mut self, config: &Config) -> Result<(), ConfigError> {
         reconfigure(self.rx.info, self.rx.kernel_clock, config)?;
 
-        self.rx.info.regs.cr1().modify(|w| {
-            w.set_rxneie(true);
-            w.set_idleie(true);
-        });
+        self.rx
+            .state
+            .eager_reads
+            .store(config.eager_reads.unwrap_or(0), Ordering::Relaxed);
+
+        configure_rx_interrupts(self.rx.info);
 
         Ok(())
     }
@@ -390,58 +518,145 @@ impl<'d> BufferedUart<'d> {
     pub fn send_break(&self) {
         self.tx.send_break()
     }
+
+    /// Set baudrate
+    pub fn set_baudrate(&self, baudrate: u32) -> Result<(), ConfigError> {
+        self.tx.set_baudrate(baudrate)?;
+        self.rx.set_baudrate(baudrate)?;
+        Ok(())
+    }
+
+    /// Read from the RX buffer, waiting until at least one byte is available.
+    ///
+    /// Returns the number of bytes read, which is at least 1 if `buf` is not empty.
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        self.rx.read(buf).await
+    }
+
+    /// Read from the RX buffer without waiting.
+    ///
+    /// Returns the number of bytes read, which may be 0 if the RX buffer is empty.
+    pub fn blocking_read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        self.rx.blocking_read(buf)
+    }
+
+    /// Wait until data is available in the RX buffer and return a slice of it.
+    ///
+    /// Call [`consume`](Self::consume) to mark bytes as read.
+    pub async fn fill_buf(&mut self) -> Result<&[u8], Error> {
+        self.rx.fill_buf().await
+    }
+
+    /// Mark `amt` bytes returned by [`fill_buf`](Self::fill_buf) as read.
+    pub fn consume(&mut self, amt: usize) {
+        self.rx.consume(amt)
+    }
+
+    /// Return whether the RX buffer contains data, so that a read would not wait.
+    pub fn read_ready(&mut self) -> Result<bool, Error> {
+        self.rx.read_ready()
+    }
+
+    /// Write to the TX buffer, waiting until there is space for at least one byte.
+    ///
+    /// Returns the number of bytes written, which is at least 1 if `buf` is not empty.
+    pub async fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+        self.tx.write(buf).await
+    }
+
+    /// Wait until the TX buffer is empty and the last byte has been transmitted.
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        self.tx.flush().await
+    }
+
+    /// Write to the TX buffer, busy-waiting until there is space for at least one byte.
+    ///
+    /// Returns the number of bytes written, which is at least 1 if `buf` is not empty.
+    pub fn blocking_write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+        self.tx.blocking_write(buf)
+    }
+
+    /// Busy-wait until the TX buffer is empty and the last byte has been transmitted.
+    pub fn blocking_flush(&mut self) -> Result<(), Error> {
+        self.tx.blocking_flush()
+    }
+
+    /// Return whether the TX buffer has space, so that a write would not wait.
+    pub fn write_ready(&mut self) -> Result<bool, Error> {
+        self.tx.write_ready()
+    }
 }
 
 impl<'d> BufferedUartRx<'d> {
-    async fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
+    /// Read from the RX buffer, waiting until at least one byte is available.
+    ///
+    /// Returns the number of bytes read, which is at least 1 if `buf` is not empty.
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         poll_fn(move |cx| {
             let state = self.state;
             let mut rx_reader = unsafe { state.rx_buf.reader() };
-            let data = rx_reader.pop_slice();
+            let mut buf_len = 0;
+            let mut data = rx_reader.pop_slice();
 
-            if !data.is_empty() {
-                let len = data.len().min(buf.len());
-                buf[..len].copy_from_slice(&data[..len]);
+            while !data.is_empty() && buf_len < buf.len() {
+                let data_len = data.len().min(buf.len() - buf_len);
+                buf[buf_len..buf_len + data_len].copy_from_slice(&data[..data_len]);
+                buf_len += data_len;
 
                 let do_pend = state.rx_buf.is_full();
-                rx_reader.pop_done(len);
+                rx_reader.pop_done(data_len);
+                reenable_rx_interrupts(self.info);
 
                 if do_pend {
                     self.info.interrupt.pend();
                 }
 
-                return Poll::Ready(Ok(len));
+                data = rx_reader.pop_slice();
             }
 
-            state.rx_waker.register(cx.waker());
-            Poll::Pending
+            if buf_len != 0 {
+                Poll::Ready(Ok(buf_len))
+            } else {
+                state.rx_waker.register(cx.waker());
+                Poll::Pending
+            }
         })
         .await
     }
 
-    fn blocking_read(&self, buf: &mut [u8]) -> Result<usize, Error> {
+    /// Read from the RX buffer without waiting.
+    ///
+    /// Returns the number of bytes read, which may be 0 if the RX buffer is empty.
+    pub fn blocking_read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         loop {
             let state = self.state;
             let mut rx_reader = unsafe { state.rx_buf.reader() };
-            let data = rx_reader.pop_slice();
+            let mut buf_len = 0;
+            let mut data = rx_reader.pop_slice();
 
-            if !data.is_empty() {
-                let len = data.len().min(buf.len());
-                buf[..len].copy_from_slice(&data[..len]);
+            while !data.is_empty() && buf_len < buf.len() {
+                let data_len = data.len().min(buf.len() - buf_len);
+                buf[buf_len..buf_len + data_len].copy_from_slice(&data[..data_len]);
+                buf_len += data_len;
 
                 let do_pend = state.rx_buf.is_full();
-                rx_reader.pop_done(len);
+                rx_reader.pop_done(data_len);
+                reenable_rx_interrupts(self.info);
 
                 if do_pend {
                     self.info.interrupt.pend();
                 }
 
-                return Ok(len);
+                data = rx_reader.pop_slice();
             }
+            return Ok(buf_len);
         }
     }
 
-    async fn fill_buf(&self) -> Result<&[u8], Error> {
+    /// Wait until data is available in the RX buffer and return a slice of it.
+    ///
+    /// Call [`consume`](Self::consume) to mark bytes as read.
+    pub async fn fill_buf(&mut self) -> Result<&[u8], Error> {
         poll_fn(move |cx| {
             let state = self.state;
             let mut rx_reader = unsafe { state.rx_buf.reader() };
@@ -457,18 +672,20 @@ impl<'d> BufferedUartRx<'d> {
         .await
     }
 
-    fn consume(&self, amt: usize) {
+    /// Mark `amt` bytes returned by [`fill_buf`](Self::fill_buf) as read.
+    pub fn consume(&mut self, amt: usize) {
         let state = self.state;
         let mut rx_reader = unsafe { state.rx_buf.reader() };
         let full = state.rx_buf.is_full();
         rx_reader.pop_done(amt);
+        reenable_rx_interrupts(self.info);
         if full {
             self.info.interrupt.pend();
         }
     }
 
-    /// we are ready to read if there is data in the buffer
-    fn read_ready(&mut self) -> Result<bool, Error> {
+    /// Return whether the RX buffer contains data, so that a read would not wait.
+    pub fn read_ready(&mut self) -> Result<bool, Error> {
         let state = self.state;
         Ok(!state.rx_buf.is_empty())
     }
@@ -477,22 +694,32 @@ impl<'d> BufferedUartRx<'d> {
     pub fn set_config(&mut self, config: &Config) -> Result<(), ConfigError> {
         reconfigure(self.info, self.kernel_clock, config)?;
 
-        self.info.regs.cr1().modify(|w| {
-            w.set_rxneie(true);
-            w.set_idleie(true);
-        });
+        self.state
+            .eager_reads
+            .store(config.eager_reads.unwrap_or(0), Ordering::Relaxed);
+
+        configure_rx_interrupts(self.info);
 
         Ok(())
+    }
+
+    /// Set baudrate
+    pub fn set_baudrate(&self, baudrate: u32) -> Result<(), ConfigError> {
+        set_baudrate(self.info, self.kernel_clock, baudrate)
     }
 }
 
 impl<'d> BufferedUartTx<'d> {
-    async fn write(&self, buf: &[u8]) -> Result<usize, Error> {
+    /// Write to the TX buffer, waiting until there is space for at least one byte.
+    ///
+    /// Returns the number of bytes written, which is at least 1 if `buf` is not empty.
+    pub async fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
         poll_fn(move |cx| {
-            let state = self.state;
-            state.tx_done.store(false, Ordering::Release);
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
 
-            let empty = state.tx_buf.is_empty();
+            let state = self.state;
 
             let mut tx_writer = unsafe { state.tx_buf.writer() };
             let data = tx_writer.push_slice();
@@ -503,18 +730,16 @@ impl<'d> BufferedUartTx<'d> {
 
             let n = data.len().min(buf.len());
             data[..n].copy_from_slice(&buf[..n]);
-            tx_writer.push_done(n);
-
-            if empty {
-                self.info.interrupt.pend();
-            }
+            commit_tx(state, &mut tx_writer, n);
+            self.info.interrupt.pend();
 
             Poll::Ready(Ok(n))
         })
         .await
     }
 
-    async fn flush(&self) -> Result<(), Error> {
+    /// Wait until the TX buffer is empty and the last byte has been transmitted.
+    pub async fn flush(&mut self) -> Result<(), Error> {
         poll_fn(move |cx| {
             let state = self.state;
 
@@ -528,44 +753,52 @@ impl<'d> BufferedUartTx<'d> {
         .await
     }
 
-    fn blocking_write(&self, buf: &[u8]) -> Result<usize, Error> {
+    /// Write to the TX buffer, busy-waiting until there is space for at least one byte.
+    ///
+    /// Returns the number of bytes written, which is at least 1 if `buf` is not empty.
+    pub fn blocking_write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
         loop {
             let state = self.state;
-            let empty = state.tx_buf.is_empty();
 
             let mut tx_writer = unsafe { state.tx_buf.writer() };
             let data = tx_writer.push_slice();
-            if !data.is_empty() {
-                let n = data.len().min(buf.len());
-                data[..n].copy_from_slice(&buf[..n]);
-                tx_writer.push_done(n);
+            if data.is_empty() {
+                continue;
+            }
 
-                if empty {
-                    self.info.interrupt.pend();
-                }
+            let n = data.len().min(buf.len());
+            data[..n].copy_from_slice(&buf[..n]);
+            commit_tx(state, &mut tx_writer, n);
+            self.info.interrupt.pend();
 
-                return Ok(n);
+            return Ok(n);
+        }
+    }
+
+    /// Busy-wait until the TX buffer is empty and the last byte has been transmitted.
+    pub fn blocking_flush(&mut self) -> Result<(), Error> {
+        loop {
+            let state = self.state;
+            if state.tx_done.load(Ordering::Acquire) {
+                return Ok(());
             }
         }
     }
 
-    fn blocking_flush(&self) -> Result<(), Error> {
-        loop {
-            let state = self.state;
-            if state.tx_buf.is_empty() {
-                return Ok(());
-            }
-        }
+    /// Return whether the TX buffer has space, so that a write would not wait.
+    pub fn write_ready(&mut self) -> Result<bool, Error> {
+        Ok(!self.state.tx_buf.is_full())
     }
 
     /// Reconfigure the driver
     pub fn set_config(&mut self, config: &Config) -> Result<(), ConfigError> {
         reconfigure(self.info, self.kernel_clock, config)?;
 
-        self.info.regs.cr1().modify(|w| {
-            w.set_rxneie(true);
-            w.set_idleie(true);
-        });
+        configure_rx_interrupts(self.info);
 
         Ok(())
     }
@@ -574,37 +807,65 @@ impl<'d> BufferedUartTx<'d> {
     pub fn send_break(&self) {
         send_break(&self.info.regs);
     }
+
+    /// Set baudrate
+    pub fn set_baudrate(&self, baudrate: u32) -> Result<(), ConfigError> {
+        set_baudrate(self.info, self.kernel_clock, baudrate)
+    }
 }
 
 impl<'d> Drop for BufferedUartRx<'d> {
     fn drop(&mut self) {
-        let state = self.state;
-        unsafe {
-            state.rx_buf.deinit();
+        if !self.is_borrowed {
+            let state = self.state;
+            self.info.regs.cr1().modify(|w| {
+                w.set_re(false);
+                w.set_rxneie(false);
+                w.set_idleie(false);
+            });
 
-            // TX is inactive if the the buffer is not available.
-            // We can now unregister the interrupt handler
-            if state.tx_buf.len() == 0 {
-                self.info.interrupt.disable();
+            unsafe {
+                state.rx_buf.deinit();
+
+                // TX is inactive if the buffer is not available.
+                // We can now unregister the interrupt handler
+                if state.tx_buf.is_empty() {
+                    self.info.interrupt.disable();
+                }
             }
+
+            drop_tx_rx(self.info, state);
+        } else {
+            mem::forget(self.rts.take());
+            mem::forget(self.rx.take());
         }
-        drop_tx_rx(self.info, state);
     }
 }
 
 impl<'d> Drop for BufferedUartTx<'d> {
     fn drop(&mut self) {
-        let state = self.state;
-        unsafe {
-            state.tx_buf.deinit();
+        if !self.is_borrowed {
+            let state = self.state;
+            self.info.regs.cr1().modify(|w| {
+                w.set_tcie(false);
+                w.set_txeie(false);
+            });
 
-            // RX is inactive if the the buffer is not available.
-            // We can now unregister the interrupt handler
-            if state.rx_buf.len() == 0 {
-                self.info.interrupt.disable();
+            unsafe {
+                state.tx_buf.deinit();
+
+                // RX is inactive if the buffer is not available.
+                // We can now unregister the interrupt handler
+                if state.rx_buf.is_empty() {
+                    self.info.interrupt.disable();
+                }
             }
+            drop_tx_rx(self.info, state);
+        } else {
+            mem::forget(self.tx.take());
+            mem::forget(self.cts.take());
+            mem::forget(self.de.take());
         }
-        drop_tx_rx(self.info, state);
     }
 }
 
@@ -617,6 +878,7 @@ fn drop_tx_rx(info: &Info, state: &State) {
         refcount == 1
     });
     if is_last_drop {
+        info.interrupt.unpend();
         info.rcc.disable();
     }
 }
@@ -635,125 +897,109 @@ impl<'d> embedded_io_async::ErrorType for BufferedUartTx<'d> {
 
 impl<'d> embedded_io_async::Read for BufferedUart<'d> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        self.rx.read(buf).await
+        BufferedUart::read(self, buf).await
     }
 }
 
 impl<'d> embedded_io_async::Read for BufferedUartRx<'d> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        Self::read(self, buf).await
+        BufferedUartRx::read(self, buf).await
     }
 }
 
 impl<'d> embedded_io_async::ReadReady for BufferedUart<'d> {
     fn read_ready(&mut self) -> Result<bool, Self::Error> {
-        BufferedUartRx::<'d>::read_ready(&mut self.rx)
+        BufferedUart::read_ready(self)
     }
 }
 
 impl<'d> embedded_io_async::ReadReady for BufferedUartRx<'d> {
     fn read_ready(&mut self) -> Result<bool, Self::Error> {
-        Self::read_ready(self)
+        BufferedUartRx::read_ready(self)
     }
 }
 
 impl<'d> embedded_io_async::BufRead for BufferedUart<'d> {
     async fn fill_buf(&mut self) -> Result<&[u8], Self::Error> {
-        self.rx.fill_buf().await
+        BufferedUart::fill_buf(self).await
     }
 
     fn consume(&mut self, amt: usize) {
-        self.rx.consume(amt)
+        BufferedUart::consume(self, amt)
     }
 }
 
 impl<'d> embedded_io_async::BufRead for BufferedUartRx<'d> {
     async fn fill_buf(&mut self) -> Result<&[u8], Self::Error> {
-        Self::fill_buf(self).await
+        BufferedUartRx::fill_buf(self).await
     }
 
     fn consume(&mut self, amt: usize) {
-        Self::consume(self, amt)
+        BufferedUartRx::consume(self, amt)
     }
 }
 
 impl<'d> embedded_io_async::Write for BufferedUart<'d> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.tx.write(buf).await
+        BufferedUart::write(self, buf).await
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.tx.flush().await
+        BufferedUart::flush(self).await
     }
 }
 
 impl<'d> embedded_io_async::Write for BufferedUartTx<'d> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        Self::write(self, buf).await
+        BufferedUartTx::write(self, buf).await
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        Self::flush(self).await
+        BufferedUartTx::flush(self).await
     }
 }
 
 impl<'d> embedded_io::Read for BufferedUart<'d> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        self.rx.blocking_read(buf)
+        BufferedUart::blocking_read(self, buf)
     }
 }
 
 impl<'d> embedded_io::Read for BufferedUartRx<'d> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        self.blocking_read(buf)
+        BufferedUartRx::blocking_read(self, buf)
     }
 }
 
 impl<'d> embedded_io::Write for BufferedUart<'d> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.tx.blocking_write(buf)
+        BufferedUart::blocking_write(self, buf)
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
-        self.tx.blocking_flush()
+        BufferedUart::blocking_flush(self)
     }
 }
 
 impl<'d> embedded_io::Write for BufferedUartTx<'d> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        Self::blocking_write(self, buf)
+        BufferedUartTx::blocking_write(self, buf)
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
-        Self::blocking_flush(self)
+        BufferedUartTx::blocking_flush(self)
     }
 }
 
-impl<'d> embedded_hal_02::serial::Read<u8> for BufferedUartRx<'d> {
-    type Error = Error;
+impl<'d> embedded_io::WriteReady for BufferedUart<'d> {
+    fn write_ready(&mut self) -> Result<bool, Self::Error> {
+        BufferedUart::write_ready(self)
+    }
+}
 
-    fn read(&mut self) -> Result<u8, nb::Error<Self::Error>> {
-        let r = self.info.regs;
-        unsafe {
-            let sr = sr(r).read();
-            if sr.pe() {
-                rdr(r).read_volatile();
-                Err(nb::Error::Other(Error::Parity))
-            } else if sr.fe() {
-                rdr(r).read_volatile();
-                Err(nb::Error::Other(Error::Framing))
-            } else if sr.ne() {
-                rdr(r).read_volatile();
-                Err(nb::Error::Other(Error::Noise))
-            } else if sr.ore() {
-                rdr(r).read_volatile();
-                Err(nb::Error::Other(Error::Overrun))
-            } else if sr.rxne() {
-                Ok(rdr(r).read_volatile())
-            } else {
-                Err(nb::Error::WouldBlock)
-            }
-        }
+impl<'d> embedded_io::WriteReady for BufferedUartTx<'d> {
+    fn write_ready(&mut self) -> Result<bool, Self::Error> {
+        BufferedUartTx::write_ready(self)
     }
 }
 
@@ -776,14 +1022,6 @@ impl<'d> embedded_hal_02::blocking::serial::Write<u8> for BufferedUartTx<'d> {
     }
 }
 
-impl<'d> embedded_hal_02::serial::Read<u8> for BufferedUart<'d> {
-    type Error = Error;
-
-    fn read(&mut self) -> Result<u8, nb::Error<Self::Error>> {
-        embedded_hal_02::serial::Read::read(&mut self.rx)
-    }
-}
-
 impl<'d> embedded_hal_02::blocking::serial::Write<u8> for BufferedUart<'d> {
     type Error = Error;
 
@@ -800,54 +1038,5 @@ impl<'d> embedded_hal_02::blocking::serial::Write<u8> for BufferedUart<'d> {
 
     fn bflush(&mut self) -> Result<(), Self::Error> {
         self.tx.blocking_flush()
-    }
-}
-
-impl<'d> embedded_hal_nb::serial::ErrorType for BufferedUart<'d> {
-    type Error = Error;
-}
-
-impl<'d> embedded_hal_nb::serial::ErrorType for BufferedUartTx<'d> {
-    type Error = Error;
-}
-
-impl<'d> embedded_hal_nb::serial::ErrorType for BufferedUartRx<'d> {
-    type Error = Error;
-}
-
-impl<'d> embedded_hal_nb::serial::Read for BufferedUartRx<'d> {
-    fn read(&mut self) -> nb::Result<u8, Self::Error> {
-        embedded_hal_02::serial::Read::read(self)
-    }
-}
-
-impl<'d> embedded_hal_nb::serial::Write for BufferedUartTx<'d> {
-    fn write(&mut self, char: u8) -> nb::Result<(), Self::Error> {
-        self.blocking_write(&[char])
-            .map(drop)
-            .map_err(nb::Error::Other)
-    }
-
-    fn flush(&mut self) -> nb::Result<(), Self::Error> {
-        self.blocking_flush().map_err(nb::Error::Other)
-    }
-}
-
-impl<'d> embedded_hal_nb::serial::Read for BufferedUart<'d> {
-    fn read(&mut self) -> Result<u8, nb::Error<Self::Error>> {
-        embedded_hal_02::serial::Read::read(&mut self.rx)
-    }
-}
-
-impl<'d> embedded_hal_nb::serial::Write for BufferedUart<'d> {
-    fn write(&mut self, char: u8) -> nb::Result<(), Self::Error> {
-        self.tx
-            .blocking_write(&[char])
-            .map(drop)
-            .map_err(nb::Error::Other)
-    }
-
-    fn flush(&mut self) -> nb::Result<(), Self::Error> {
-        self.tx.blocking_flush().map_err(nb::Error::Other)
     }
 }

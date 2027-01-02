@@ -24,10 +24,7 @@ async fn main(spawner: Spawner) {
     info!("Hello World!");
 
     let config = Config::default();
-    let usart = Uart::new(
-        p.USART1, p.PA10, p.PA9, Irqs, p.DMA1_CH3, p.DMA1_CH1, config,
-    )
-    .unwrap();
+    let usart = Uart::new(p.USART1, p.PA9, p.PA10, p.DMA1_CH3, p.DMA1_CH1, Irqs, config).unwrap();
 
     let (tx, rx) = usart.split();
     static mut DMA_BUF: [u8; DMA_BUF_SIZE] = [0; DMA_BUF_SIZE];
@@ -35,7 +32,7 @@ async fn main(spawner: Spawner) {
 
     info!("Spawning tasks");
     spawner.spawn(transmit_task(tx).unwrap());
-        spawner.spawn(receive_task(rx).unwrap());
+    spawner.spawn(receive_task(rx).unwrap());
 }
 
 #[embassy_executor::task]
