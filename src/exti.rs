@@ -13,7 +13,7 @@ use core::task::{Context, Poll};
 use embassy_hal_internal::{impl_peripheral, Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
 
-use crate::gpio::{AnyPin, Input, Level, Pin as GpioPin, Pull};
+use crate::gpio::{ExtiPin, Flex, Input, Level, Pin as GpioPin, Pull};
 use crate::pac::exti::regs::Lines;
 use crate::pac::EXTI;
 use crate::{interrupt, pac, peripherals};
@@ -82,13 +82,19 @@ impl<'d> Unpin for ExtiInput<'d> {}
 
 impl<'d> ExtiInput<'d> {
     /// Create an EXTI input.
-    pub fn new<T: GpioPin>(pin: Peri<'d, T>, ch: Peri<'d, T::ExtiChannel>, pull: Pull) -> Self {
-        // Needed if using AnyPin+AnyChannel.
-        assert_eq!(pin.pin(), ch.number());
+    pub fn new<T: GpioPin + ExtiPin>(pin: Peri<'d, T>, ch: Peri<'d, T::ExtiChannel>, pull: Pull) -> Self {
+        Self::from_input(Input::new(pin, pull), ch)
+    }
 
-        Self {
-            pin: Input::new(pin, pull),
-        }
+    /// Use an existing input with the matching EXTI line.
+    pub fn from_input<C: Channel>(pin: Input<'d>, ch: Peri<'d, C>) -> Self {
+        assert_eq!(pin.pin.pin.pin(), ch.number());
+        Self { pin }
+    }
+
+    /// Use a flexible pin configured as an input with the matching EXTI line.
+    pub fn from_flex<C: Channel>(pin: Flex<'d>, ch: Peri<'d, C>) -> Self {
+        Self::from_input(Input::from_flex(pin), ch)
     }
 
     /// Get whether the pin is high.
@@ -103,7 +109,7 @@ impl<'d> ExtiInput<'d> {
 
     /// Get the pin level.
     pub fn get_level(&self) -> Level {
-        self.pin.get_level()
+        self.pin.level()
     }
 
     /// Asynchronously wait until the pin is high.
@@ -206,7 +212,7 @@ impl<'d> embedded_hal_async::digital::Wait for ExtiInput<'d> {
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 struct ExtiInputFuture<'a> {
     pin: u8,
-    phantom: PhantomData<&'a mut AnyPin>,
+    phantom: PhantomData<&'a mut ()>,
 }
 
 impl<'a> ExtiInputFuture<'a> {

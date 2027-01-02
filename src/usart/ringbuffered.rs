@@ -10,7 +10,6 @@ use core::sync::atomic::{Ordering, compiler_fence};
 use core::task::Poll;
 
 use embassy_embedded_hal::SetConfig;
-use embassy_hal_internal::Peri;
 use embedded_io_async::ReadReady;
 use futures_util::future::{Either, select};
 
@@ -19,7 +18,7 @@ use super::{
 };
 #[cfg(dma)]
 use crate::dma::ReadableRingBuffer;
-use crate::gpio::{AnyPin, SealedPin as _};
+use crate::gpio::{Flex};
 use crate::mode::Async;
 use crate::time::Hertz;
 use crate::usart::{Regs, Sr};
@@ -31,8 +30,8 @@ pub struct RingBufferedUartRx<'d> {
     info: &'static Info,
     state: &'static State,
     kernel_clock: Hertz,
-    rx: Option<Peri<'d, AnyPin>>,
-    rts: Option<Peri<'d, AnyPin>>,
+    rx: Option<Flex<'d>>,
+    rts: Option<Flex<'d>>,
     ring_buf: ReadableRingBuffer<'d, u8>,
 }
 
@@ -228,8 +227,6 @@ impl<'d> RingBufferedUartRx<'d> {
 impl Drop for RingBufferedUartRx<'_> {
     fn drop(&mut self) {
         self.stop_uart();
-        self.rx.as_ref().map(|x| x.set_as_disconnected());
-        self.rts.as_ref().map(|x| x.set_as_disconnected());
         super::drop_tx_rx(self.info, self.state);
     }
 }

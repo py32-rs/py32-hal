@@ -242,7 +242,7 @@ impl<'d> DacChannel<'d, Blocking> {
         _peri: Peri<'d, T>,
         pin: Peri<'d, impl DacPin<T, C>>,
     ) -> Self {
-        pin.set_as_analog();
+        pin.pin_number().set_as_analog();
         rcc::enable_and_reset::<T>();
         T::state().acquire(1);
         Self::new_inner::<T, C>(None)
@@ -254,7 +254,7 @@ impl<'d> DacChannel<'d, Blocking> {
         trigger: impl ChannelTrigger<T>,
         pin: Peri<'d, impl DacPin<T, C>>,
     ) -> Self {
-        pin.set_as_analog();
+        pin.pin_number().set_as_analog();
         rcc::enable_and_reset::<T>();
         T::state().acquire(1);
         Self::new_inner::<T, C>(Some(trigger.signal()))
@@ -360,8 +360,8 @@ impl<'d> Dac<'d, Blocking> {
         pin_ch1: Peri<'d, impl DacPin<T, Ch1>>,
         pin_ch2: Peri<'d, impl DacPin<T, Ch2>>,
     ) -> Self {
-        pin_ch1.set_as_analog();
-        pin_ch2.set_as_analog();
+        pin_ch1.pin_number().set_as_analog();
+        pin_ch2.pin_number().set_as_analog();
         rcc::enable_and_reset::<T>();
         T::state().acquire(2);
 
@@ -380,8 +380,8 @@ impl<'d> Dac<'d, Blocking> {
         pin_ch1: Peri<'d, impl DacPin<T, Ch1>>,
         pin_ch2: Peri<'d, impl DacPin<T, Ch2>>,
     ) -> Self {
-        pin_ch1.set_as_analog();
-        pin_ch2.set_as_analog();
+        pin_ch1.pin_number().set_as_analog();
+        pin_ch2.pin_number().set_as_analog();
         rcc::enable_and_reset::<T>();
         T::state().acquire(2);
 
