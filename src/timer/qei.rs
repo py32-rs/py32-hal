@@ -1,17 +1,67 @@
-//! Quadrature decoder using a timer.
-
 // The following code is modified from embassy-stm32
 // https://github.com/embassy-rs/embassy/tree/main/embassy-stm32
 // Special thanks to the Embassy Project and its contributors for their work!
 
-use core::marker::PhantomData;
+//! Quadrature decoder using a timer.
 
-use crate::pac::timer::vals;
-use embassy_hal_internal::Peri;
+use py32_metapac::timer::vals::{self, Sms};
 
+use super::Word;
 use super::low_level::Timer;
-use super::{Channel1Pin, Channel2Pin, GeneralInstance4Channel};
+pub use super::{Ch1, Ch2};
+use super::{GeneralInstance4Channel, TimerPin};
+use crate::Peri;
 use crate::gpio::{AfType, Flex, Pull};
+use crate::timer::{CoreInstance, TimerChannel};
+
+/// Qei driver config.
+///
+/// `T` is the timer instance.
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[derive(Clone, Copy)]
+pub struct Config<T: CoreInstance> {
+    /// Configures the internal pull up/down resistor for Qei's channel 1 pin.
+    pub ch1_pull: Pull,
+    /// Configures the internal pull up/down resistor for Qei's channel 2 pin.
+    pub ch2_pull: Pull,
+    /// Specifies the encoder mode to use for the Qei peripheral.
+    pub mode: QeiMode,
+    /// Sets the auto-reload value for the counter.
+    pub auto_reload: T::Word,
+}
+
+impl<T: CoreInstance> Default for Config<T> {
+    fn default() -> Self {
+        Self {
+            ch1_pull: Pull::None,
+            ch2_pull: Pull::None,
+            mode: QeiMode::Mode3,
+            auto_reload: unwrap!(T::Word::try_from(T::Word::max() as u64)),
+        }
+    }
+}
+
+/// Quadrature encoder mode.
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[derive(Clone, Copy)]
+pub enum QeiMode {
+    /// Direct alias for [`Sms::ENCODER_MODE_1`]
+    Mode1,
+    /// Direct alias for [`Sms::ENCODER_MODE_2`]
+    Mode2,
+    /// Direct alias for [`Sms::ENCODER_MODE_3`]
+    Mode3,
+}
+
+impl From<QeiMode> for Sms {
+    fn from(mode: QeiMode) -> Self {
+        match mode {
+            QeiMode::Mode1 => Sms::ENCODER_MODE_1,
+            QeiMode::Mode2 => Sms::ENCODER_MODE_2,
+            QeiMode::Mode3 => Sms::ENCODER_MODE_3,
+        }
+    }
+}
 
 /// Counting direction
 pub enum Direction {
@@ -21,50 +71,34 @@ pub enum Direction {
     Downcounting,
 }
 
-/// Channel 1 marker type.
-pub enum Ch1 {}
-/// Channel 2 marker type.
-pub enum Ch2 {}
+trait SealedQeiChannel: TimerChannel {}
 
-/// Wrapper for using a pin with QEI.
-pub struct QeiPin<'d, T, Channel> {
-    _pin: core::mem::ManuallyDrop<Flex<'d>>,
-    phantom: PhantomData<(T, Channel)>,
-}
+/// Marker trait for a timer channel eligible for use with QEI.
+#[expect(private_bounds)]
+pub trait QeiChannel: SealedQeiChannel {}
 
-macro_rules! channel_impl {
-    ($new_chx:ident, $channel:ident, $pin_trait:ident) => {
-        impl<'d, T: GeneralInstance4Channel> QeiPin<'d, T, $channel> {
-            #[doc = concat!("Create a new ", stringify!($channel), " QEI pin instance.")]
-            pub fn $new_chx(pin: Peri<'d, impl $pin_trait<T>>) -> Self {
-                critical_section::with(|_| {
-                    pin.pin_number().set_low();
-                    pin.pin_number().set_as_af(pin.af_num(), AfType::input(Pull::None));
-                });
-                QeiPin {
-                    _pin: core::mem::ManuallyDrop::new(crate::gpio::Flex::new(pin)),
-                    phantom: PhantomData,
-                }
-            }
-        }
-    };
-}
+impl QeiChannel for Ch1 {}
+impl QeiChannel for Ch2 {}
 
-channel_impl!(new_ch1, Ch1, Channel1Pin);
-channel_impl!(new_ch2, Ch2, Channel2Pin);
+impl SealedQeiChannel for Ch1 {}
+impl SealedQeiChannel for Ch2 {}
 
 /// Quadrature decoder driver.
 pub struct Qei<'d, T: GeneralInstance4Channel> {
     inner: Timer<'d, T>,
+    _ch1: Flex<'d>,
+    _ch2: Flex<'d>,
 }
 
 impl<'d, T: GeneralInstance4Channel> Qei<'d, T> {
-    /// Create a new quadrature decoder driver.
-    pub fn new(tim: Peri<'d, T>, _ch1: QeiPin<'d, T, Ch1>, _ch2: QeiPin<'d, T, Ch2>) -> Self {
-        Self::new_inner(tim)
-    }
-
-    fn new_inner(tim: Peri<'d, T>) -> Self {
+    /// Create a new quadrature decoder driver, with a given [`Config`].
+    #[allow(unused)]
+    pub fn new<CH1: QeiChannel, CH2: QeiChannel>(
+        tim: Peri<'d, T>,
+        ch1: Peri<'d, impl TimerPin<T, CH1>>,
+        ch2: Peri<'d, impl TimerPin<T, CH2>>,
+        config: Config<T>,
+    ) -> Self {
         let inner = Timer::new(tim);
         let r = inner.regs_gp16();
 
@@ -84,13 +118,17 @@ impl<'d, T: GeneralInstance4Channel> Qei<'d, T> {
         });
 
         r.smcr().modify(|w| {
-            w.set_sms(vals::Sms::ENCODER_MODE_3);
+            w.set_sms(config.mode.into());
         });
 
-        r.arr().modify(|w| w.set_arr(u16::MAX));
+        inner.set_max_compare_value(config.auto_reload);
         r.cr1().modify(|w| w.set_cen(true));
 
-        Self { inner }
+        Self {
+            inner,
+            _ch1: set_as_af!(ch1, AfType::input(config.ch1_pull), Flex::set_low),
+            _ch2: set_as_af!(ch2, AfType::input(config.ch2_pull), Flex::set_low),
+        }
     }
 
     /// Get direction.
@@ -102,7 +140,12 @@ impl<'d, T: GeneralInstance4Channel> Qei<'d, T> {
     }
 
     /// Get count.
-    pub fn count(&self) -> u16 {
-        self.inner.regs_gp16().cnt().read().cnt()
+    pub fn count(&self) -> u32 {
+        self.inner.get_counter().into()
+    }
+
+    /// Reset count.
+    pub fn reset(&mut self) {
+        self.inner.reset();
     }
 }

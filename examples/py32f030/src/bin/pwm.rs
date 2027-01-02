@@ -14,7 +14,7 @@ async fn main(_spawner: Spawner) {
     let p = py32_hal::init(Default::default());
     info!("Hello World!");
 
-    let ch4_pin = PwmPin::new_ch4(p.PA1, OutputType::PushPull);
+    let ch4_pin = PwmPin::new(p.PA1, OutputType::PushPull);
     let mut pwm = SimplePwm::new(
         p.TIM1,
         None,
